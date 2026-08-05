@@ -4,6 +4,41 @@ Lightning-powered, fair, prepaid coffee accounting for a privately-owned office 
 
 See [`espresso-club.md`](./espresso-club.md) for the full design spec.
 
+## Screenshots
+
+Captured against the dev stack (`docker compose up -d` — FakeWallet funding
+source, simulated NFC taps, seeded demo members). The touchscreen shots are
+800px wide, matching the official Pi 7" panel the kiosk targets.
+
+### Touchscreen
+
+The screen next to the machine. Idle until a card is tapped; the tap opens a
+30-second session, and the whole purchase is one more touch.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/menu-idle.png" alt="Idle screen reading 'Tap your card to begin'"><br><em>Idle — waiting for a card</em></td>
+<td width="50%"><img src="docs/screenshots/menu-session.png" alt="Session screen showing a member's balance and the drink grid"><br><em>Tapped in — balance + one-touch drinks</em></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/menu-gift-recipient.png" alt="Gift flow, picking a teammate"><br><em>Gifting — pick a teammate…</em></td>
+<td><img src="docs/screenshots/menu-gift-drink.png" alt="Gift flow, picking a drink for the chosen teammate"><br><em>…then pick their drink</em></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/onboard.png" alt="Join page with a detected card UID and a name field"><br><em><code>/onboard</code> — tap an unregistered card, add a name</em></td>
+<td><img src="docs/screenshots/topup-invoice.png" alt="Top-up page showing a Lightning invoice QR code"><br><em><code>/topup</code> — scan with any Lightning wallet</em></td>
+</tr>
+</table>
+
+### Operator dashboard
+
+`/admin` — members and balances, who's drinking what, and the live drink menu.
+Card UIDs are reassignable here when someone loses a fob.
+
+<img src="docs/screenshots/admin.png" alt="Admin dashboard showing members, balances, a 30-day leaderboard, and recent activity" width="100%">
+
+<img src="docs/screenshots/admin-drinks.png" alt="Drinks admin page for adding and editing menu items and prices" width="100%">
+
 ## What's in here
 
 ```
@@ -25,6 +60,8 @@ bitcoin-idea/
 │   ├── smoke_test.sh        # End-to-end smoke test
 │   └── seed_demo_users.py   # Insert a few users for quick demos
 ├── signs/                   # Output directory for printable signs
+├── docs/                    # hardware, operations, Lightning testing
+│   └── screenshots/         # README screenshots
 └── tests/                   # pytest
 
 ../docker/espresso-club/
