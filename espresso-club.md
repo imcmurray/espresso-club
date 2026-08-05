@@ -115,10 +115,10 @@ harmless to switch on/off. No grind = no shot.
 | Item                              | Cost       | Notes                              |
 |-----------------------------------|------------|------------------------------------|
 | Raspberry Pi 4 (4GB)              | ~$55       | brain                              |
-| Official 7" touchscreen           | ~$80       | (or 3.5" for $25 if compact)       |
-| PN532 NFC reader (USB or I²C)     | ~$15       | tap surface                        |
+| Raspberry Pi Touch Display 2, 7"  | ~$60       | 720×1280 DSI                       |
+| PN532 NFC reader (USB-CDC serial) | ~$30       | tap surface                        |
 | Shelly Plus 1 smart relay         | ~$20       | gates grinder power                |
-| MIFARE NFC cards (50-pack)        | ~$15       | $0.30/staff member                 |
+| NTAG213 PVC cards (10-pack)       | ~$20       | ~$2/staff member; bulk is cheaper  |
 | Pi case + PSU + microSD           | ~$30       |                                    |
 | **Total hardware (one-time)**     | **~$215**  |                                    |
 | Lightning node hosting            | $0–$10/mo  | self-hosted free / Voltage $10/mo  |

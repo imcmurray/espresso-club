@@ -6,8 +6,12 @@ Modes:
 - TAP_SIMULATOR=true  — opens a tiny HTTP listener on :9999 that accepts
                         POST /tap {uid: "..."} so you can fake taps from curl
                         or a browser. No hardware required.
-- TAP_SIMULATOR=false — real PN532 via nfcpy. USB by default; for I²C on Pi
-                        set NFC_DEVICE=i2c:/dev/i2c-1.
+- TAP_SIMULATOR=false — real PN532 via nfcpy. Set NFC_DEVICE to an nfcpy device
+                        path; see docs/hardware.md. The recommended USB-C PN532
+                        is a CDC serial device: NFC_DEVICE=tty:ACM0:pn532.
+
+nfcpy supports usb:, tty: and udp: paths only — there is no I²C or SPI driver,
+despite the PN532 chip itself offering those modes.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ logging.basicConfig(level=logging.INFO,
 
 ESPRESSO_APP_URL = os.environ.get("ESPRESSO_APP_URL", "http://espresso-app:8080")
 SIMULATOR = os.environ.get("TAP_SIMULATOR", "true").lower() == "true"
-NFC_DEVICE = os.environ.get("NFC_DEVICE", "usb")  # or "i2c:/dev/i2c-1"
+NFC_DEVICE = os.environ.get("NFC_DEVICE", "usb")  # e.g. "tty:ACM0:pn532"
 DEBOUNCE_SECONDS = float(os.environ.get("NFC_DEBOUNCE_SECONDS", "2.0"))
 
 
