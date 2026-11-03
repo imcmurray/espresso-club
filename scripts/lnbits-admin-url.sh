@@ -9,7 +9,7 @@
 # Usage:
 #   ./scripts/lnbits-admin-url.sh
 #   ./scripts/lnbits-admin-url.sh espresso-lnbits   # custom container name
-#   HOST=192.168.1.210 ./scripts/lnbits-admin-url.sh
+#   HOST=192.168.1.71 ./scripts/lnbits-admin-url.sh
 #
 # You usually don't need this — the espresso app talks to LNbits over the API
 # and the operator never touches its UI. Run it only when you want to poke
