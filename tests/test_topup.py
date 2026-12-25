@@ -7,7 +7,8 @@ import re
 
 import pytest
 
-from lnbits_client import PaymentStatus
+import payments
+from lnbits_client import PaymentRejected, PaymentStatus
 
 from .conftest import Fault
 from .flow_helpers import START_SATS, run_app
@@ -287,6 +288,270 @@ def test_admin_has_no_headings_without_problems(run):
         assert r.status_code == 200
         assert "Refunds owed" not in r.text
         assert "Payments to check" not in r.text
+        assert "Paid, not confirmed served" not in r.text
+
+    run(scenario)
+
+
+# ---- unconfirmed deliveries and re-checks (spec AC 2, 13-16) ---------------
+
+PAID_HEADING = "Paid, not confirmed served"
+SAYS_PAID = "LNbits now says: paid"
+SAYS_UNPAID = "LNbits now says: unpaid so far"
+SAYS_NOTHING = "LNbits gave no answer"
+ANSWERS = (SAYS_PAID, SAYS_UNPAID, SAYS_NOTHING)
+
+
+def _cards(page):
+    """The payment-issue cards, as (heading, text) in page order."""
+    found = []
+    for section in page.split("<h2>")[1:]:
+        heading = section.split("</h2>")[0]
+        for card in section.split('payment-issue">')[1:]:
+            found.append((heading, card.split("\n    </div>")[0]))
+    return found
+
+
+def _card(page, row_id):
+    [(heading, text)] = [c for c in _cards(page)
+                         if re.search(rf"row #{row_id}\b", c[1])]
+    return heading, text
+
+
+def _answers(card):
+    return [a for a in ANSWERS if a in card]
+
+
+def _snapshot(env):
+    with env.state.db.connect() as conn:
+        dump = list(conn.iterdump())
+    return dump, {k: w.balance_sats for k, w in env.ln.wallets.items()}
+
+
+async def _load_admin(env):
+    """GET /admin, checking that it writes nothing and moves no money."""
+    before = _snapshot(env)
+    env.ln.calls.clear()
+    r = await env.client.get("/admin")
+    assert r.status_code == 200, r.text
+    assert _snapshot(env) == before
+    assert not any(c.endswith(("pay_invoice", "create_invoice"))
+                   for c in env.ln.calls)
+    return r.text
+
+
+def _spy_checks(monkeypatch, ln, broken=()):
+    seen = []
+    real = ln.is_invoice_paid
+
+    async def is_invoice_paid(*, invoice_key, payment_hash):
+        seen.append((invoice_key, payment_hash))
+        if payment_hash in broken:
+            raise RuntimeError("down")
+        return await real(invoice_key=invoice_key, payment_hash=payment_hash)
+
+    monkeypatch.setattr(ln, "is_invoice_paid", is_invoice_paid)
+    return seen
+
+
+async def _unclear(env, action="buy", name="Ann"):
+    env.ln.faults = {"pay_invoice": Fault(before=TimeoutError())}
+    await env.tap(name)
+    r = await (env.buy() if action == "buy" else env.gift("Bob"))
+    assert r.status_code == 504, r.text
+    env.ln.faults = {}
+    return env.rows()[-1]
+
+
+def test_cancelled_pulse_shows_on_admin(run, fake_ln):
+    async def scenario(env):
+        await env.member("Ann")
+        for when in ("gate", "gate_after"):
+            env.relay.fault = Fault(**{when: asyncio.Event()})
+            await env.tap("Ann")
+            entered = env.relay.entered
+            task = asyncio.create_task(env.buy())
+            await env.wait_until(lambda: env.relay.entered == entered + 1)
+            task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(task, return_exceptions=True), 10)
+            assert task.cancelled()
+
+        rows = env.rows()
+        assert len(rows) == 2
+        page = await _load_admin(env)
+        for row in rows:
+            heading, card = _card(page, row["id"])
+            assert heading == PAID_HEADING
+            for text in ("Ann", "Espresso", "0.40", "800 sats", "just now",
+                         row["payment_hash"]):
+                assert text in card
+            assert _answers(card) == []
+        # Known to be paid, so LNbits is not asked about them.
+        assert "is_invoice_paid" not in fake_ln.calls
+        assert "Payments to check" not in page
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("action", ["buy", "gift"])
+def test_late_payment_shows_on_admin(run, fake_ln, monkeypatch, action):
+    async def scenario(env):
+        await env.member("Ann")
+        await env.member("Bob")
+        row = await _unclear(env, action)
+        seen = _spy_checks(monkeypatch, fake_ln)
+        key = ("adm-treasury" if action == "buy"
+               else env.wallet("Bob").invoice_key)
+
+        heading, card = _card(await _load_admin(env), row["id"])
+        assert heading == "Payments to check"
+        assert _answers(card) == [SAYS_UNPAID]
+        assert seen == [(key, row["payment_hash"])]
+
+        fake_ln.mark_paid(row["payment_hash"])
+        heading, card = _card(await _load_admin(env), row["id"])
+        assert heading == "Payments to check"
+        assert _answers(card) == [SAYS_PAID]
+        assert env.gifts() == []
+
+    run(scenario)
+
+
+def test_unclear_refund_is_rechecked_and_unpaid_is_not(run, fake_ln,
+                                                       monkeypatch):
+    async def scenario(env):
+        await env.member("Ann")
+        env.relay.fault = Fault(before=RuntimeError("relay"))
+        for fault in (Fault(before=TimeoutError()),
+                      Fault(before=PaymentRejected("no"))):
+            fake_ln.faults = {"refund:pay_invoice": fault}
+            await env.tap("Ann")
+            assert (await env.buy()).status_code == 503
+        fake_ln.faults = {}
+        unclear, unpaid = [r for r in env.rows()
+                           if r["meta"].get("event") == "refund_owed"]
+        assert unclear["meta"]["refund_outcome"] == "unknown"
+        assert unpaid["meta"]["refund_outcome"] == "unpaid"
+        seen = _spy_checks(monkeypatch, fake_ln)
+
+        page = await _load_admin(env)
+        assert _answers(_card(page, unclear["id"])[1]) == [SAYS_UNPAID]
+        assert _answers(_card(page, unpaid["id"])[1]) == []
+        assert seen == [(env.wallet("Ann").invoice_key,
+                         unclear["meta"]["refund_payment_hash"])]
+
+        fake_ln.mark_paid(unclear["meta"]["refund_payment_hash"])
+        page = await _load_admin(env)
+        assert _answers(_card(page, unclear["id"])[1]) == [SAYS_PAID]
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("how", ["error", "hang"])
+def test_one_failed_recheck_only_affects_its_row(run, fake_ln, monkeypatch,
+                                                 how):
+    async def scenario(env):
+        await env.member("Ann")
+        bad = await _unclear(env)
+        good = await _unclear(env)
+        real = fake_ln.is_invoice_paid
+
+        async def is_invoice_paid(*, invoice_key, payment_hash):
+            if payment_hash == bad["payment_hash"]:
+                if how == "hang":
+                    await asyncio.sleep(60)
+                raise RuntimeError("down")
+            return await real(invoice_key=invoice_key,
+                              payment_hash=payment_hash)
+
+        monkeypatch.setattr(fake_ln, "is_invoice_paid", is_invoice_paid)
+        if how == "hang":
+            monkeypatch.setattr(payments, "CHECK_TIMEOUT_SECONDS", 0.5)
+        page = await _load_admin(env)
+        assert _answers(_card(page, bad["id"])[1]) == [SAYS_NOTHING]
+        assert _answers(_card(page, good["id"])[1]) == [SAYS_UNPAID]
+
+    run(scenario)
+
+
+def test_rechecks_run_concurrently(run, fake_ln):
+    async def scenario(env):
+        await env.member("Ann")
+        await _unclear(env)
+        await _unclear(env)
+        gate = asyncio.Event()
+        fake_ln.faults = {"is_invoice_paid": Fault(gate=gate)}
+        fake_ln.calls.clear()
+        task = asyncio.create_task(env.client.get("/admin"))
+        await env.wait_until(
+            lambda: fake_ln.calls.count("is_invoice_paid") == 2)
+        gate.set()
+        page = (await asyncio.wait_for(task, 10)).text
+        assert page.count(SAYS_UNPAID) == 2
+
+    run(scenario)
+
+
+def test_rows_that_cannot_be_looked_up_do_not_break_admin(run, fake_ln,
+                                                          monkeypatch):
+    async def scenario(env):
+        ann = await env.member("Ann")
+        keyless = env.state.db.create_user(
+            name="Nokey", lnbits_wallet_id="x", lnbits_admin_key="x",
+            lnbits_invoice_key="", nfc_uid="CARD-Nokey")
+
+        def record(**meta):
+            return env.state.db.record(
+                user_id=ann.id, kind="adjustment", drink_id="espresso",
+                amount_sats=800, amount_usd=0.4,
+                meta={"event": "payment_unknown", "drink_name": "Espresso",
+                      **meta})
+
+        no_hash = record()
+        unusable = [record(payment_hash=f"h{i}", recipient_user_id=value)
+                    for i, value in enumerate(
+                        (9999, "abc", None, True, 10 ** 30, keyless.id))]
+        seen = _spy_checks(monkeypatch, fake_ln)
+
+        page = await _load_admin(env)
+        assert _answers(_card(page, no_hash)[1]) == []
+        for row_id in unusable:
+            assert _answers(_card(page, row_id)[1]) == [SAYS_NOTHING]
+        assert seen == []
+
+        # Same for a purchase when the operator wallet key is empty.
+        purchase_row = record(payment_hash="h-purchase")
+        monkeypatch.setattr(fake_ln, "admin_key", "")
+        page = await _load_admin(env)
+        assert _answers(_card(page, purchase_row)[1]) == [SAYS_NOTHING]
+        assert seen == []
+
+    run(scenario)
+
+
+def test_documented_sql_clears_unconfirmed_deliveries(run):
+    async def scenario(env):
+        await env.member("Ann")
+        for _ in range(2):
+            env.relay.fault = Fault(gate=asyncio.Event())
+            await env.tap("Ann")
+            entered = env.relay.entered
+            task = asyncio.create_task(env.buy())
+            await env.wait_until(lambda: env.relay.entered == entered + 1)
+            task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(task, return_exceptions=True), 10)
+        served, repaid = [r["id"] for r in env.rows()]
+        with env.state.db.connect() as conn:
+            conn.execute(
+                "UPDATE ledger SET kind = 'purchase', meta = "
+                "json_remove(meta, '$.event') WHERE id = ?", (served,))
+            conn.execute(
+                "UPDATE ledger SET meta = json_set(meta, '$.event', "
+                "'refund_settled') WHERE id = ?", (repaid,))
+        assert env.state.db.unresolved_payments() == []
+        assert PAID_HEADING not in (await env.client.get("/admin")).text
 
     run(scenario)
 

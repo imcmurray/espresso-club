@@ -43,6 +43,7 @@ _TRANSITIONS: dict[tuple[State, Event], State] = {
 
 _LEDGER_EVENTS: dict[State, str] = {
     State.CLAIMED: "payment_unknown",
+    State.PAID: "delivery_unconfirmed",
     State.UNKNOWN: "payment_unknown",
     State.UNPAID: "payment_not_charged",
     State.REFUND_OWED: "refund_owed",
@@ -54,14 +55,16 @@ def can_afford(balance_sats: int, cost_sats: int) -> bool:
     return cost_sats >= 1 and balance_sats >= cost_sats
 
 
-def resolve_checks(checks: tuple[bool | None, ...]) -> Event:
+def resolve_checks(checks: tuple[bool | None, ...], *,
+                   failed_for_good: bool = False) -> Event:
     """Turn status readings, in time order, into a payment event.
 
-    True is paid, False is unpaid, None is no answer.
+    True is paid, False is unpaid, None is no answer. "Unpaid" may still
+    change, so only `failed_for_good` shows that nothing was charged.
     """
     if any(c is True for c in checks):
         return Event.PAYMENT_CONFIRMED
-    if checks and checks[-1] is False:
+    if failed_for_good:
         return Event.PAYMENT_REJECTED
     return Event.PAYMENT_UNRESOLVED
 
@@ -75,4 +78,4 @@ def ledger_event(state: State) -> str | None:
 
 
 def needs_operator(state: State) -> bool:
-    return state in (State.UNKNOWN, State.REFUND_OWED)
+    return state in (State.PAID, State.UNKNOWN, State.REFUND_OWED)

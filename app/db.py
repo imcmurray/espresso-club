@@ -396,7 +396,8 @@ class Database:
             return bool(row) and row["payment_hash"] == payment_hash
 
     def unresolved_payments(self) -> list[tuple[LedgerEntry, str]]:
-        """Refunds owed and payments to check, with user names, newest first."""
+        """Refunds owed, payments to check and paid drinks not confirmed
+        served, with user names, newest first."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -408,7 +409,8 @@ class Database:
             ).fetchall()
         entries = [(_to_entry(r), r["user_name"]) for r in rows]
         return [(e, n) for e, n in entries
-                if e.meta.get("event") in ("refund_owed", "payment_unknown")]
+                if e.meta.get("event") in ("refund_owed", "payment_unknown",
+                                           "delivery_unconfirmed")]
 
     def recent_for_user(self, user_id: int, limit: int = 20) -> list[LedgerEntry]:
         with self.connect() as conn:

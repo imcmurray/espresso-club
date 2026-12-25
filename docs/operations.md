@@ -90,10 +90,17 @@ For production you should:
 
 ## Payment problems
 
-`/admin` lists what needs you under **Refunds owed** and **Payments to check**.
-Neither heading appears when there is nothing to do. A purchase that is still in
-progress may show under "Payments to check" for a few seconds; reload before
-acting. Nothing is retried or reconciled automatically.
+`/admin` lists what needs you under **Refunds owed**, **Payments to check** and
+**Paid, not confirmed served**. A heading appears only when it has entries. A
+purchase that is still in progress may show under "Payments to check" or "Paid,
+not confirmed served" for a few seconds; reload before acting. Nothing is
+retried or reconciled automatically.
+
+Each time you open `/admin`, unclear payments and refunds are looked up again and
+the card shows LNbits's current answer: "paid", "unpaid so far", or that it gave
+no answer. The page changes nothing: no rows are updated and no money moves.
+"Unpaid" may still change while the invoice is valid, which is one hour; check
+again after that before treating it as final.
 
 ### Ledger events (`meta.event`)
 
@@ -101,8 +108,9 @@ acting. Nothing is retried or reconciled automatically.
 |---|---|---|
 | `payment_unknown` | We couldn't tell whether the payment went through (or the app stopped mid-payment). No drink or gift was recorded. | Look up the hash, then repay if needed and mark `payment_checked`. |
 | `refund_owed` | The grinder didn't start and the refund didn't go through, or couldn't be confirmed. `meta.refund_outcome` is `unpaid` or `unknown`; if it is missing, treat it as `unknown`. | Check the refund hash, repay if needed and mark `refund_settled`. |
+| `delivery_unconfirmed` | Paid, but the app stopped before the grinder confirmed. | Ask the member whether they got the coffee, then clear the row (below). |
 | `relay_failed_refund` | The grinder didn't start and the member was refunded. | Check the relay (power, Wi-Fi, `SHELLY_HOST`). |
-| `payment_not_charged` | The payment didn't go through (0 sats; `meta.attempted_sats` holds the price). | Nothing. If a member says they were charged, look up the hash. |
+| `payment_not_charged` | LNbits refused the payment or reported it as failed for good (0 sats; `meta.attempted_sats` holds the price). | Nothing. If a member says they were charged, look up the hash. |
 | `gift_sent` / `gift_received` | A completed gift. | Nothing. |
 
 ### What the customer was told
@@ -114,6 +122,10 @@ acting. Nothing is retried or reconciled automatically.
 | "the grinder didn't start, so your $X was refunded." | `relay_failed_refund`. |
 | "the grinder didn't start and we couldn't confirm your $X refund." | `refund_owed`. |
 | "something went wrong with your order. Please don't try again." | An unexpected error. Check `docker logs espresso-app`, then `/admin` and Recent activity: the payment row, if one was written, is still there. |
+
+If a purchase appears both under "Paid, not confirmed served" and under "Refunds
+owed" (match the purchase payment hash), it is one debt: repay it once, then
+clear both rows.
 
 ### Looking up a hash in LNbits
 
@@ -127,7 +139,9 @@ gift (member keys are in the `lnbits_invoice_key` column of the espresso DB's
 curl -H "X-Api-Key: <invoice key>" http://<host>:5000/api/v1/payments/<hash>
 ```
 
-`"paid": true` means the money moved. A 404 or `"paid": false` means it has not.
+`"paid": true` means the money moved. A 404 or `"paid": false` means it has not
+arrived *yet*, which is not proof that it never will: check again once the
+invoice has expired (one hour) before treating it as final.
 
 ### Repaying a member
 
@@ -158,6 +172,12 @@ UPDATE ledger SET meta = json_set(meta, '$.event', 'refund_settled') WHERE id = 
 
 -- an unconfirmed payment you have checked
 UPDATE ledger SET meta = json_set(meta, '$.event', 'payment_checked') WHERE id = <row>;
+
+-- paid, not confirmed served: the member did get the coffee
+UPDATE ledger SET kind = 'purchase', meta = json_remove(meta, '$.event') WHERE id = <row>;
+
+-- paid, not confirmed served: not served, and you have repaid them by hand
+UPDATE ledger SET meta = json_set(meta, '$.event', 'refund_settled') WHERE id = <row>;
 ```
 
 ## Disaster recovery

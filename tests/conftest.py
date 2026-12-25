@@ -24,6 +24,7 @@ class Fault:
     gate: asyncio.Event | None = None      # pause until this is set
     before: BaseException | None = None    # raise without taking effect
     after: BaseException | None = None     # take effect, then raise
+    gate_after: asyncio.Event | None = None  # take effect, then pause
 
 
 async def _with_fault(fault: Fault | None, effect):
@@ -32,6 +33,8 @@ async def _with_fault(fault: Fault | None, effect):
     if fault and fault.before:
         raise fault.before
     result = effect()
+    if fault and fault.gate_after:
+        await fault.gate_after.wait()
     if fault and fault.after:
         raise fault.after
     return result
@@ -67,6 +70,7 @@ class FakeLNbits:
         # hash -> (payer invoice_key or None if external, dest key, sats)
         self.payments: dict[str, tuple[str | None, str, int]] = {}
         self.refund_hashes: set[str] = set()
+        self.failed_hashes: set[str] = set()  # reported as failed for good
         self.faults: dict[str, Fault] = {}
         self.calls: list[str] = []   # names, "refund:" prefixed for refunds
 
@@ -152,6 +156,11 @@ class FakeLNbits:
     def _status(self, invoice_key, payment_hash):
         from lnbits_client import PaymentStatus
         if payment_hash not in self.payments:
+            if payment_hash in self.failed_hashes:
+                dest_key, sats = self.invoices[payment_hash]
+                return PaymentStatus(
+                    False, sats if invoice_key == dest_key else -sats,
+                    payment_hash, failed=True)
             return PaymentStatus(False, None, payment_hash)
         _, dest_key, sats = self.payments[payment_hash]
         return PaymentStatus(

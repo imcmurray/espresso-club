@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -12,8 +14,11 @@ from fastapi.templating import Jinja2Templates
 from pathlib import Path
 
 from config import price_to_sats, sats_to_usd
-from db import Drink
+from db import Drink, LedgerEntry
+from payments import read_status
+from state import AppState
 
+log = logging.getLogger("espresso.admin")
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
 
@@ -233,6 +238,58 @@ async def admin_node(request: Request):
 
 # -- main dashboard ---------------------------------------------------------
 
+_READINGS = {True: "paid", False: "unpaid", None: "no answer"}
+
+
+def _recheck_target(state: AppState,
+                    entry: LedgerEntry) -> tuple[str, str | None] | None:
+    """(payment hash, key of the receiving wallet) for an unclear payment.
+
+    None if the row is not one to look up; a None key if that wallet can't
+    be worked out.
+    """
+    event = entry.meta.get("event")
+    if event == "payment_unknown":
+        payment_hash = entry.payment_hash or entry.meta.get("payment_hash")
+        is_gift = "recipient_user_id" in entry.meta
+        owner_id = entry.meta.get("recipient_user_id")
+    elif (event == "refund_owed"
+          and entry.meta.get("refund_outcome") != "unpaid"):
+        payment_hash = entry.meta.get("refund_payment_hash")
+        is_gift = False
+        owner_id = entry.user_id
+    else:
+        return None
+    if not payment_hash or not isinstance(payment_hash, str):
+        return None
+
+    if event == "payment_unknown" and not is_gift:
+        return payment_hash, state.ln.admin_key or None
+    owner = None
+    if type(owner_id) is int:    # not bool
+        try:
+            owner = state.db.get_user(owner_id)
+        except Exception:
+            log.exception("could not look up the wallet for ledger row %d",
+                          entry.id)
+    return payment_hash, (owner.lnbits_invoice_key or None) if owner else None
+
+
+async def _lnbits_says(state: AppState,
+                       entries: list[LedgerEntry]) -> dict[int, str]:
+    """Ask LNbits about each unclear payment, all at once. Read-only."""
+    async def read(payment_hash: str, key: str | None) -> str:
+        if key is None:
+            return _READINGS[None]
+        return _READINGS[await read_status(
+            state.ln, dest_invoice_key=key, payment_hash=payment_hash)]
+
+    targets = {e.id: t for e in entries
+               if (t := _recheck_target(state, e)) is not None}
+    readings = await asyncio.gather(*(read(*t) for t in targets.values()))
+    return dict(zip(targets, readings))
+
+
 @router.get("/admin", response_class=HTMLResponse)
 async def admin_dashboard(request: Request):
     state = request.app.state.app_state
@@ -255,6 +312,7 @@ async def admin_dashboard(request: Request):
     month_ago = int(time.time()) - 30 * 86400
     leaderboard = state.db.leaderboard(since_ts=month_ago)
     unresolved = state.db.unresolved_payments()
+    lnbits_says = await _lnbits_says(state, [e for e, _ in unresolved])
 
     return templates.TemplateResponse(
         request,
@@ -267,6 +325,10 @@ async def admin_dashboard(request: Request):
                              if e.meta["event"] == "refund_owed"],
             "payments_to_check": [(e, n) for e, n in unresolved
                                   if e.meta["event"] == "payment_unknown"],
+            "deliveries_unconfirmed": [
+                (e, n) for e, n in unresolved
+                if e.meta["event"] == "delivery_unconfirmed"],
+            "lnbits_says": lnbits_says,
             "sats_to_usd": sats_to_usd,
             "fmt_ts": fmt_ts,
         },
