@@ -1,6 +1,10 @@
 <div class="invoice-card paid">
     <h3>✅ Paid!</h3>
+    {% if balance_usd is not none %}
     <p>{{ user.name }}'s new balance: <strong>${{ "%.2f"|format(balance_usd) }}</strong></p>
+    {% else %}
+    <p>{{ user.name }}, your payment arrived, but the balance is unavailable right now.</p>
+    {% endif %}
 
     {% if is_first_topup %}
     <div class="welcome-callout">

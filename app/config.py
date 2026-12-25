@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from pathlib import Path
 
@@ -45,6 +46,9 @@ class Settings(BaseSettings):
 
     btc_usd_rate: float = 50000.0
 
+    topup_min_usd: float = 1.0
+    topup_max_usd: float = 200.0
+
 
 @lru_cache
 def get_settings() -> Settings:
@@ -68,6 +72,27 @@ def usd_to_sats(usd: float, btc_usd: float | None = None) -> int:
     rate = btc_usd if btc_usd is not None else get_settings().btc_usd_rate
     sats_per_usd = 100_000_000 / rate
     return int(round(usd * sats_per_usd))
+
+
+def price_to_sats(price_usd: float) -> int:
+    """Sats to charge for a drink. Raises ValueError if it cannot be sold."""
+    if not math.isfinite(price_usd) or price_usd < 0:
+        raise ValueError("price must be a positive number")
+    try:
+        sats = usd_to_sats(price_usd)
+    except OverflowError:
+        raise ValueError("price is too large") from None
+    if sats < 1:
+        raise ValueError("price must be worth at least 1 sat")
+    if sats > 2**63 - 1:   # SQLite's largest integer
+        raise ValueError("price is too large")
+    return sats
+
+
+def topup_amount_ok(amount_usd: float) -> bool:
+    settings = get_settings()
+    return (math.isfinite(amount_usd)
+            and settings.topup_min_usd <= amount_usd <= settings.topup_max_usd)
 
 
 def sats_to_usd(sats: int, btc_usd: float | None = None) -> float:

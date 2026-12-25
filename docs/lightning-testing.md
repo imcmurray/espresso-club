@@ -252,6 +252,9 @@ Manual sweep (until we add an admin button):
 | Channel-open fee is higher than expected on first topup | One-time fee, ~$1.50 minimum | Expected. Subsequent topups within channel capacity are nearly free. |
 | LNbits UI says "first install" again after restart | The credentials file was lost (volume wipe) | Delete `lnbits-data` volume entirely and let it re-init from scratch. **You'll lose all sub-wallets.** Don't do this on a real deployment unless you've already swept funds. |
 | Lost the seed phrase | Cannot recover from this. | Sweep funds out before destroying the stack. Re-deploy fresh. |
+| Screen says the grinder didn't start and the money was refunded | The relay call failed | Check the relay's power, network and `SHELLY_HOST`. |
+| Screen says the refund couldn't be confirmed; `/admin` shows "Refunds owed" | Relay failed, then the refund failed or timed out | See [Payment problems](./operations.md#payment-problems): check the refund hash, then repay. |
+| Screen says the payment couldn't be confirmed; `/admin` shows "Payments to check" | LNbits timed out or dropped the connection mid-payment | See [Payment problems](./operations.md#payment-problems): look up the hash before repaying. |
 
 ---
 

@@ -72,6 +72,8 @@ main a:visited, .session-card a:visited, .idle a:visited, .invoice-card a:visite
     border-radius: 0.5rem;
     position: relative;
     overflow: hidden;
+    /* A long unbroken name must wrap rather than be clipped. */
+    overflow-wrap: anywhere;
 }
 
 /* CTA buttons that ride along inside the .message div — used for the
@@ -420,6 +422,8 @@ th { color: var(--accent); font-weight: 600; }
 table.kv { width: auto; }
 table.kv th { text-align: right; color: var(--muted); padding-right: 1rem; font-weight: normal; }
 .small { font-size: 0.8rem; word-break: break-all; }
+/* Unresolved payments on /admin: long names must wrap, not spill. */
+.payment-issue { overflow-wrap: anywhere; }
 
 .balance-grid {
     display: grid; gap: 1rem; margin: 1rem 0;

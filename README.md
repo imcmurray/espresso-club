@@ -39,6 +39,21 @@ Card UIDs are reassignable here when someone loses a fob.
 
 <img src="docs/screenshots/admin-drinks.png" alt="Drinks admin page for adding and editing menu items and prices" width="100%">
 
+## What happens when you buy
+
+One card tap buys at most one drink or gift, however many times the button is
+pressed. The payment is written to the ledger before it is made, so money that
+may have moved always ends up as one of:
+
+- **served** — the drink is recorded and the grinder switched on (or the gift
+  recorded for the recipient);
+- **refunded** — the grinder didn't start and the money went back;
+- **on `/admin`** — a refund that is owed, or a payment that couldn't be
+  confirmed. See [Payment problems](./docs/operations.md#payment-problems).
+
+Top-ups are limited to $1–$200 each by default (`TOPUP_MIN_USD`,
+`TOPUP_MAX_USD`), and are recorded once, with the amount LNbits reports.
+
 ## What's in here
 
 ```
@@ -49,6 +64,8 @@ bitcoin-idea/
 │   ├── main.py
 │   ├── db.py                # SQLite users + ledger
 │   ├── lnbits_client.py     # LNbits REST client
+│   ├── purchase.py          # Purchase/gift state machine (pure)
+│   ├── payments.py          # Pay an invoice, resolve unclear outcomes
 │   ├── relay.py             # Shelly + simulator drivers
 │   ├── routers/             # /onboard, /menu, /buy, /topup, /admin
 │   ├── templates/           # Jinja2/HTMX

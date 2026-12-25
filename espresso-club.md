@@ -135,7 +135,7 @@ distribution is optional.
 - **FastAPI + HTMX webapp** on the Pi:
   - `/onboard` — register a new user + their NFC UID
   - `/menu` — touchscreen UI: tap card → show name + balance + drink options
-  - `/buy/{drink}` — debit LNbits sub-wallet, pulse the Shelly relay
+  - `/buy/{drink}` — charge the LNbits sub-wallet once, record it, pulse the Shelly relay, and refund if the relay fails
   - `/topup/{user}` — generate a Lightning invoice QR for $5/$10/$20
   - `/admin` — operator view: ledger, refill log, low-balance users
 - **Slack bot** (Bolt SDK) — onboarding, low-balance pings, monthly leaderboard.

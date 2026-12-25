@@ -90,6 +90,8 @@ class AppState:
     SESSION_TIMEOUT_SECONDS = 30
     MESSAGE_TIMEOUT_SECONDS = 30
     UNKNOWN_TAP_WINDOW_SECONDS = 30
+    # How long the "paying…" message may stay up while a payment is in flight.
+    PROCESSING_TIMEOUT_SECONDS = 120
 
     async def set_session(self, user_id: int, user_name: str,
                            balance_sats: int,
@@ -131,6 +133,32 @@ class AppState:
             self.last_message_expires_at = (
                 time.time() + self.MESSAGE_TIMEOUT_SECONDS if message else 0.0
             )
+
+    async def claim_session(self, expected: CurrentSession, *,
+                            message: str) -> bool:
+        """Take the session for one purchase, so that a second button press
+        finds nothing to spend from. False if it is gone or was replaced."""
+        async with self._lock:
+            if self.current is not expected or not expected.is_active():
+                return False
+            self.current = None
+            self._set_message(message, timeout=self.PROCESSING_TIMEOUT_SECONDS)
+            return True
+
+    async def post_message(self, message: str, *,
+                           topup_user_id: int | None = None) -> None:
+        """Show a message without touching the session: someone else may have
+        tapped while a payment was in progress."""
+        async with self._lock:
+            self._set_message(message, timeout=self.MESSAGE_TIMEOUT_SECONDS,
+                              topup_user_id=topup_user_id)
+
+    def _set_message(self, message: str, *, timeout: int,
+                     topup_user_id: int | None = None) -> None:
+        self.last_message = message
+        self.last_message_join_card_uid = None
+        self.last_message_topup_user_id = topup_user_id
+        self.last_message_expires_at = time.time() + timeout
 
     def session_or_none(self) -> CurrentSession | None:
         if self.current and self.current.is_active():

@@ -7,6 +7,7 @@ running stack.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -15,6 +16,25 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+
+
+@dataclass
+class Fault:
+    """How one fake call misbehaves. Set any combination."""
+    gate: asyncio.Event | None = None      # pause until this is set
+    before: BaseException | None = None    # raise without taking effect
+    after: BaseException | None = None     # take effect, then raise
+
+
+async def _with_fault(fault: Fault | None, effect):
+    if fault and fault.gate:
+        await fault.gate.wait()
+    if fault and fault.before:
+        raise fault.before
+    result = effect()
+    if fault and fault.after:
+        raise fault.after
+    return result
 
 
 @dataclass
@@ -30,6 +50,11 @@ class FakeLNbits:
     """In-memory stand-in for LNbitsClient.
 
     Captures wallet creates, balance reads, internal transfers, and invoices.
+
+    Misbehaviour is set per call name in `faults`, e.g.
+    faults["pay_invoice"] = Fault(after=TimeoutError()). Calls belonging to a
+    refund look up "refund:<name>" instead, so the two are controlled apart.
+    A raised TimeoutError (or httpx.ReadTimeout) stands for a timeout.
     """
 
     def __init__(self):
@@ -39,6 +64,16 @@ class FakeLNbits:
         # Mirrors LNbitsClient.admin_key — the operator wallet's adminkey,
         # used as the treasury "destination" by the buy_drink flow.
         self.admin_key: str = "adm-treasury"
+        # hash -> (payer invoice_key or None if external, dest key, sats)
+        self.payments: dict[str, tuple[str | None, str, int]] = {}
+        self.refund_hashes: set[str] = set()
+        self.faults: dict[str, Fault] = {}
+        self.calls: list[str] = []   # names, "refund:" prefixed for refunds
+
+    async def _call(self, name, effect, *, refund=False):
+        name = f"refund:{name}" if refund else name
+        self.calls.append(name)
+        return await _with_fault(self.faults.get(name), effect)
 
     async def aclose(self):
         pass
@@ -82,53 +117,101 @@ class FakeLNbits:
         raise KeyError(admin_key)
 
     async def wallet_balance_sats(self, *, invoice_key):
-        return self._wallet_by_invoice(invoice_key).balance_sats
+        return await self._call(
+            "wallet_balance_sats",
+            lambda: self._wallet_by_invoice(invoice_key).balance_sats)
 
     async def create_invoice(self, *, invoice_key, amount_sats, memo=""):
-        h = f"hash-{len(self.invoices)+1}"
-        self.invoices[h] = (invoice_key, amount_sats)
-        return type("Invoice", (), dict(
-            payment_hash=h,
-            payment_request=f"lnbc{amount_sats}n1p{h}",
-            checking_id=h,
-        ))
+        refund = memo.startswith("Refund")
+
+        def effect():
+            h = f"hash-{len(self.invoices) + len(self.payments) + 1}"
+            self.invoices[h] = (invoice_key, amount_sats)
+            if refund:
+                self.refund_hashes.add(h)
+            return type("Invoice", (), dict(
+                payment_hash=h,
+                payment_request=f"lnbc{amount_sats}n1p{h}",
+                checking_id=h,
+            ))
+
+        return await self._call("create_invoice", effect, refund=refund)
+
+    async def get_payment(self, *, invoice_key, payment_hash):
+        return await self._call(
+            "get_payment",
+            lambda: self._status(invoice_key, payment_hash),
+            refund=payment_hash in self.refund_hashes)
 
     async def is_invoice_paid(self, *, invoice_key, payment_hash):
-        # In tests we mark invoices "paid" by calling fund_wallet directly.
-        return payment_hash not in self.invoices
+        return await self._call(
+            "is_invoice_paid",
+            lambda: self._status(invoice_key, payment_hash).paid,
+            refund=payment_hash in self.refund_hashes)
+
+    def _status(self, invoice_key, payment_hash):
+        from lnbits_client import PaymentStatus
+        if payment_hash not in self.payments:
+            return PaymentStatus(False, None, payment_hash)
+        _, dest_key, sats = self.payments[payment_hash]
+        return PaymentStatus(
+            True, sats if invoice_key == dest_key else -sats, payment_hash)
 
     async def pay_invoice(self, *, admin_key, bolt11):
         # Find the matching invoice. In real flow LNbits decodes bolt11; here
         # we look it up by the hash embedded in the fake bolt11 string.
         h = bolt11.split("p")[-1]
-        inv = self.invoices.pop(h, None)
-        if not inv:
-            raise RuntimeError("invoice not found / already paid")
-        dest_invoice_key, sats = inv
-        src = self._wallet_by_admin(admin_key)
-        if src.balance_sats < sats:
-            self.invoices[h] = inv  # restore
-            raise RuntimeError("insufficient")
-        dst = self._wallet_by_invoice(dest_invoice_key)
-        src.balance_sats -= sats
-        dst.balance_sats += sats
-        return {"ok": True}
 
-    async def transfer_internal(self, *, source_admin_key, dest_invoice_key,
-                                 amount_sats, memo=""):
-        invoice = await self.create_invoice(
-            invoice_key=dest_invoice_key, amount_sats=amount_sats, memo=memo)
-        return await self.pay_invoice(admin_key=source_admin_key,
-                                       bolt11=invoice.payment_request)
+        def effect():
+            inv = self.invoices.get(h)
+            if not inv:
+                raise RuntimeError("invoice not found / already paid")
+            dest_invoice_key, sats = inv
+            src = self._wallet_by_admin(admin_key)
+            if src.balance_sats < sats:
+                raise RuntimeError("insufficient")
+            dst = self._wallet_by_invoice(dest_invoice_key)
+            src.balance_sats -= sats
+            dst.balance_sats += sats
+            del self.invoices[h]
+            self.payments[h] = (src.invoice_key, dest_invoice_key, sats)
+            return {"ok": True}
+
+        return await self._call("pay_invoice", effect,
+                                refund=h in self.refund_hashes)
 
     # test helpers ------------------------------------------------------
+    def mark_paid(self, payment_hash: str):
+        """Settle an invoice from outside, as a Lightning top-up would."""
+        dest_key, sats = self.invoices.pop(payment_hash)
+        self.fund_wallet(dest_key, sats)
+        self.payments[payment_hash] = (None, dest_key, sats)
+
     def fund_wallet(self, invoice_key: str, sats: int):
         self._wallet_by_invoice(invoice_key).balance_sats += sats
+
+
+class FakeRelay:
+    """Controllable relay; install as app.state.app_state.relay."""
+
+    def __init__(self):
+        self.pulse_count = 0
+        self.fault: Fault | None = None
+
+    async def pulse(self, seconds):
+        def effect():
+            self.pulse_count += 1
+        await _with_fault(self.fault, effect)
 
 
 @pytest.fixture
 def fake_ln():
     return FakeLNbits()
+
+
+@pytest.fixture
+def fake_relay():
+    return FakeRelay()
 
 
 @pytest.fixture

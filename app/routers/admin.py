@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pathlib import Path
 
-from config import sats_to_usd
+from config import price_to_sats, sats_to_usd
 from db import Drink
 
 router = APIRouter()
@@ -52,6 +52,13 @@ def fmt_ts(ts: int) -> str:
 
 # -- drinks CRUD ------------------------------------------------------------
 
+def _require_sellable(price_usd: float) -> None:
+    try:
+        price_to_sats(price_usd)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @router.get("/admin/drinks", response_class=HTMLResponse)
 async def drinks_list(request: Request):
     state = request.app.state.app_state
@@ -72,6 +79,7 @@ async def drinks_create(
     drink_id: str = Form(""),
 ):
     state = request.app.state.app_state
+    _require_sellable(price_usd)
     new_id = drink_id.strip() or _slugify(name)
     if state.db.get_drink(new_id):
         raise HTTPException(409, f"drink id '{new_id}' already exists")
@@ -125,6 +133,7 @@ async def drinks_update(
     state = request.app.state.app_state
     if not state.db.get_drink(drink_id):
         raise HTTPException(404, "no such drink")
+    _require_sellable(price_usd)
     d = state.db.update_drink(
         drink_id,
         name=name.strip(), emoji=emoji.strip(),
@@ -245,6 +254,7 @@ async def admin_dashboard(request: Request):
     recent = state.db.recent_global(limit=30)
     month_ago = int(time.time()) - 30 * 86400
     leaderboard = state.db.leaderboard(since_ts=month_ago)
+    unresolved = state.db.unresolved_payments()
 
     return templates.TemplateResponse(
         request,
@@ -253,6 +263,10 @@ async def admin_dashboard(request: Request):
             "users": user_rows,
             "recent": recent,
             "leaderboard": leaderboard,
+            "refunds_owed": [(e, n) for e, n in unresolved
+                             if e.meta["event"] == "refund_owed"],
+            "payments_to_check": [(e, n) for e, n in unresolved
+                                  if e.meta["event"] == "payment_unknown"],
             "sats_to_usd": sats_to_usd,
             "fmt_ts": fmt_ts,
         },

@@ -25,7 +25,20 @@ log = logging.getLogger("espresso.lnbits")
 
 
 class LNbitsError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class PaymentRejected(LNbitsError):
+    """The payment definitely did not happen."""
+
+
+@dataclass
+class PaymentStatus:
+    paid: bool
+    amount_sats: int | None   # signed: negative means outgoing
+    payment_hash: str
 
 
 @dataclass
@@ -98,7 +111,8 @@ class LNbitsClient:
         r = await self._client.request(method, f"{self.base_url}{path}",
                                         headers=headers, json=json)
         if r.status_code >= 400:
-            raise LNbitsError(f"{method} {path} -> {r.status_code}: {r.text}")
+            raise LNbitsError(f"{method} {path} -> {r.status_code}: {r.text}",
+                              status_code=r.status_code)
         return r.json() if r.content else {}
 
     # -- account / wallet creation -------------------------------------------
@@ -231,7 +245,8 @@ class LNbitsClient:
             checking_id=data["checking_id"],
         )
 
-    async def is_invoice_paid(self, *, invoice_key: str, payment_hash: str) -> bool:
+    async def get_payment(self, *, invoice_key: str,
+                          payment_hash: str) -> PaymentStatus:
         # LNbits v1.5.x returns 404 "Payment does not exist" for invoices
         # that haven't been paid yet (older versions returned {"paid": false}).
         # Treat 404 as "not paid yet" — anything else is a real error.
@@ -239,30 +254,46 @@ class LNbitsClient:
             data = await self._request("GET", f"/api/v1/payments/{payment_hash}",
                                         key=invoice_key)
         except LNbitsError as e:
-            if " 404:" in str(e):
-                return False
+            if e.status_code == 404:
+                return PaymentStatus(paid=False, amount_sats=None,
+                                     payment_hash=payment_hash)
             raise
-        return bool(data.get("paid"))
+        details = data.get("details") or {}
+        msat = details.get("amount")
+        amount_sats = None
+        if msat is not None:
+            # msat -> sat, truncating toward zero so the sign is kept.
+            msat = int(msat)
+            amount_sats = msat // 1000 if msat >= 0 else -(-msat // 1000)
+        return PaymentStatus(
+            paid=bool(data.get("paid")),
+            amount_sats=amount_sats,
+            payment_hash=details.get("payment_hash") or payment_hash,
+        )
+
+    async def is_invoice_paid(self, *, invoice_key: str, payment_hash: str) -> bool:
+        status = await self.get_payment(invoice_key=invoice_key,
+                                        payment_hash=payment_hash)
+        return status.paid
 
     async def pay_invoice(self, *, admin_key: str, bolt11: str) -> dict:
-        body = {"out": True, "bolt11": bolt11}
-        return await self._request("POST", "/api/v1/payments", key=admin_key, json=body)
+        """Pay a bolt11 invoice.
 
-    async def transfer_internal(self, *, source_admin_key: str,
-                                 dest_invoice_key: str, amount_sats: int,
-                                 memo: str = "") -> dict:
-        """Move sats between two LNbits wallets. Used for drink purchases:
-        debit the user's wallet, credit the operator/treasury wallet.
-
-        Implementation: create an invoice on the destination, pay it from the
-        source. LNbits short-circuits internal transfers so this is instant
-        and free.
+        Raises PaymentRejected only when the payment cannot have happened:
+        the request never reached LNbits, or LNbits refused it. Every other
+        failure leaves the outcome unknown.
         """
-        invoice = await self.create_invoice(
-            invoice_key=dest_invoice_key, amount_sats=amount_sats, memo=memo,
-        )
-        return await self.pay_invoice(admin_key=source_admin_key,
-                                       bolt11=invoice.payment_request)
+        body = {"out": True, "bolt11": bolt11}
+        try:
+            return await self._request("POST", "/api/v1/payments",
+                                       key=admin_key, json=body)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+            raise PaymentRejected(f"could not reach LNbits: {e!r}") from e
+        except LNbitsError as e:
+            code = e.status_code
+            if code is not None and 400 <= code < 500 and code != 408:
+                raise PaymentRejected(str(e), status_code=code) from e
+            raise
 
     # -- admin -------------------------------------------------------------
 

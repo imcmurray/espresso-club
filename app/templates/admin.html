@@ -7,6 +7,35 @@
         <a href="/admin/node">→ Lightning node status</a>
     </p>
 
+    {% if refunds_owed %}
+    <h2>Refunds owed</h2>
+    {% for entry, name in refunds_owed %}
+    <div class="status-card status-down payment-issue">
+        <strong>{{ name }}</strong> · {{ entry.meta.get('drink_name') or entry.drink_id }} ·
+        ${{ "%.2f"|format(entry.amount_usd) }} ({{ entry.amount_sats }} sats) ·
+        {{ fmt_ts(entry.timestamp) }} · row #{{ entry.id }}
+        {% if entry.meta.get('refund_payment_hash') %}
+        <div>Refund payment{% if entry.meta.get('refund_outcome') != 'unpaid' %} (check this before paying by hand){% endif %}:
+            <code class="small">{{ entry.meta.get('refund_payment_hash') }}</code></div>
+        {% endif %}
+        <div>Purchase payment: <code class="small">{{ entry.meta.get('purchase_payment_hash') }}</code></div>
+    </div>
+    {% endfor %}
+    {% endif %}
+
+    {% if payments_to_check %}
+    <h2>Payments to check</h2>
+    {% for entry, name in payments_to_check %}
+    <div class="status-card status-down payment-issue">
+        <strong>{{ name }}</strong> · {{ entry.meta.get('drink_name') or entry.drink_id }}
+        {% if entry.meta.get('recipient_name') %}(gift for {{ entry.meta.get('recipient_name') }}){% endif %} ·
+        ${{ "%.2f"|format(entry.amount_usd) }} ({{ entry.amount_sats }} sats) ·
+        {{ fmt_ts(entry.timestamp) }} · row #{{ entry.id }}
+        <div>Payment: <code class="small">{{ entry.payment_hash or entry.meta.get('payment_hash') }}</code></div>
+    </div>
+    {% endfor %}
+    {% endif %}
+
     <h2>Members</h2>
     <table class="members-table">
         <thead>
@@ -55,7 +84,7 @@
             <tr>
                 <td title="{{ entry.timestamp }}">{{ fmt_ts(entry.timestamp) }}</td>
                 <td>{{ name }}</td>
-                <td>{{ entry.kind }}{% if entry.drink_id %} · {{ entry.drink_id }}{% endif %}</td>
+                <td>{{ entry.kind }}{% if entry.meta.get('event') %} · {{ entry.meta.get('event') }}{% endif %}{% if entry.drink_id %} · {{ entry.drink_id }}{% endif %}</td>
                 <td>${{ "%.2f"|format(entry.amount_usd) }}</td>
             </tr>
             {% endfor %}
