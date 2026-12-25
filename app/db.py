@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS ledger (
     amount_usd REAL NOT NULL,
     balance_after_sats INTEGER,
     timestamp INTEGER NOT NULL,
-    meta TEXT
+    meta TEXT,
+    payment_hash TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_user_ts ON ledger(user_id, timestamp DESC);
@@ -158,6 +159,7 @@ class LedgerEntry:
     balance_after_sats: int | None
     timestamp: int
     meta: dict
+    payment_hash: str | None = None
 
 
 class Database:
@@ -173,11 +175,36 @@ class Database:
             # SQLite has no IF NOT EXISTS for ADD COLUMN, so try/except.
             for sql in [
                 "ALTER TABLE users ADD COLUMN lnbits_user_id TEXT",
+                "ALTER TABLE ledger ADD COLUMN payment_hash TEXT",
             ]:
                 try:
                     conn.execute(sql)
                 except sqlite3.OperationalError:
                     pass
+            self._backfill_payment_hashes(conn)
+            # Not in SCHEMA: an old table only has the column after the ALTER.
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_payment_hash "
+                "ON ledger(payment_hash)"
+            )
+
+    @staticmethod
+    def _backfill_payment_hashes(conn: sqlite3.Connection) -> None:
+        """Copy meta.payment_hash into the column. The lowest id wins a
+        duplicated hash; the other rows are kept with a null column."""
+        taken = {r["payment_hash"] for r in conn.execute(
+            "SELECT payment_hash FROM ledger WHERE payment_hash IS NOT NULL")}
+        rows = conn.execute(
+            "SELECT id, meta FROM ledger "
+            "WHERE payment_hash IS NULL AND meta IS NOT NULL ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            value = _load_meta(row["meta"]).get("payment_hash")
+            if not isinstance(value, str) or not value or value in taken:
+                continue
+            conn.execute("UPDATE ledger SET payment_hash = ? WHERE id = ?",
+                         (value, row["id"]))
+            taken.add(value)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -255,19 +282,133 @@ class Database:
         drink_id: str | None = None,
         balance_after_sats: int | None = None,
         meta: dict | None = None,
+        payment_hash: str | None = None,
     ) -> int:
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO ledger (user_id, kind, drink_id, amount_sats, amount_usd,
-                    balance_after_sats, timestamp, meta)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    balance_after_sats, timestamp, meta, payment_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (user_id, kind, drink_id, amount_sats, amount_usd,
                  balance_after_sats, int(time.time()),
-                 json.dumps(meta) if meta else None),
+                 json.dumps(meta) if meta else None, payment_hash),
             )
             return cur.lastrowid
+
+    def settle_entry(self, entry_id: int, *, kind: str, meta: dict,
+                     amount_sats: int | None = None,
+                     amount_usd: float | None = None,
+                     payment_hash: str | None = None) -> None:
+        """Update a row once its outcome is known. None leaves a column as
+        it was; meta is replaced."""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE ledger
+                   SET kind = ?, meta = ?,
+                       amount_sats = COALESCE(?, amount_sats),
+                       amount_usd = COALESCE(?, amount_usd),
+                       payment_hash = COALESCE(?, payment_hash)
+                 WHERE id = ?
+                """,
+                (kind, json.dumps(meta) if meta else None, amount_sats,
+                 amount_usd, payment_hash, entry_id),
+            )
+
+    def set_balance_after(self, entry_id: int, balance_sats: int) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE ledger SET balance_after_sats = ? WHERE id = ?",
+                         (balance_sats, entry_id))
+
+    def complete_gift(self, entry_id: int, *, sender: User, recipient: User,
+                      drink: Drink, amount_sats: int, payment_hash: str) -> None:
+        """Record a paid gift in one transaction: the sender's write-ahead
+        row, the gift itself and the recipient's row."""
+        now = int(time.time())
+        with self.connect() as conn:
+            row = conn.execute("SELECT meta FROM ledger WHERE id = ?",
+                               (entry_id,)).fetchone()
+            sent_meta = {
+                **_load_meta(row["meta"]),
+                "event": "gift_sent",
+                "recipient_user_id": recipient.id,
+                "recipient_name": recipient.name,
+                "drink_name": drink.name,
+            }
+            conn.execute(
+                "UPDATE ledger SET kind = 'adjustment', meta = ?, "
+                "payment_hash = ? WHERE id = ?",
+                (json.dumps(sent_meta), payment_hash, entry_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO gifts (sender_user_id, recipient_user_id,
+                    drink_id, drink_name, amount_sats, amount_usd, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sender.id, recipient.id, drink.id, drink.name,
+                 amount_sats, drink.price_usd, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO ledger (user_id, kind, drink_id, amount_sats,
+                    amount_usd, timestamp, meta)
+                VALUES (?, 'adjustment', ?, ?, ?, ?, ?)
+                """,
+                (recipient.id, drink.id, amount_sats, drink.price_usd, now,
+                 json.dumps({"event": "gift_received",
+                             "sender_user_id": sender.id,
+                             "sender_name": sender.name,
+                             "drink_name": drink.name})),
+            )
+
+    def record_topup(self, *, user_id: int, payment_hash: str,
+                     amount_sats: int, amount_usd: float,
+                     balance_after_sats: int | None) -> LedgerEntry:
+        """Record a top-up once per payment hash. Returns whichever row holds
+        the hash, which may not be a top-up or belong to this user."""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ledger (user_id, kind, amount_sats, amount_usd,
+                    balance_after_sats, timestamp, meta, payment_hash)
+                VALUES (?, 'topup', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(payment_hash) DO NOTHING
+                """,
+                (user_id, amount_sats, amount_usd, balance_after_sats,
+                 int(time.time()),
+                 json.dumps({"payment_hash": payment_hash}), payment_hash),
+            )
+            row = conn.execute("SELECT * FROM ledger WHERE payment_hash = ?",
+                               (payment_hash,)).fetchone()
+            return _to_entry(row)
+
+    def is_first_topup(self, user_id: int, payment_hash: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT payment_hash FROM ledger "
+                "WHERE user_id = ? AND kind = 'topup' "
+                "ORDER BY timestamp, id LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            return bool(row) and row["payment_hash"] == payment_hash
+
+    def unresolved_payments(self) -> list[tuple[LedgerEntry, str]]:
+        """Refunds owed and payments to check, with user names, newest first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT l.*, u.name AS user_name FROM ledger l
+                JOIN users u ON u.id = l.user_id
+                WHERE l.kind = 'adjustment'
+                ORDER BY l.timestamp DESC, l.id DESC
+                """
+            ).fetchall()
+        entries = [(_to_entry(r), r["user_name"]) for r in rows]
+        return [(e, n) for e, n in entries
+                if e.meta.get("event") in ("refund_owed", "payment_unknown")]
 
     def recent_for_user(self, user_id: int, limit: int = 20) -> list[LedgerEntry]:
         with self.connect() as conn:
@@ -406,16 +547,6 @@ class Database:
 
     # -- analytics -----------------------------------------------------------
 
-    def count_ledger_entries_for(self, user_id: int, kind: str) -> int:
-        """Count ledger rows of a given kind for a single user.
-        Used by the topup flow to detect first-time vs returning users."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM ledger WHERE user_id = ? AND kind = ?",
-                (user_id, kind),
-            ).fetchone()
-            return int(row["n"])
-
     def leaderboard(self, since_ts: int) -> list[tuple[str, int, int]]:
         """Top spenders since `since_ts`. Returns (name, drinks, sats_spent)."""
         with self.connect() as conn:
@@ -431,6 +562,15 @@ class Database:
             return [(r["name"], r["drinks"], r["sats"]) for r in rows]
 
 
+def _load_meta(raw: str | None) -> dict:
+    """Parse a meta column; anything that isn't a JSON object reads as empty."""
+    try:
+        meta = json.loads(raw) if raw else {}
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
 def _to_entry(row: sqlite3.Row) -> LedgerEntry:
     return LedgerEntry(
         id=row["id"],
@@ -441,5 +581,6 @@ def _to_entry(row: sqlite3.Row) -> LedgerEntry:
         amount_usd=row["amount_usd"],
         balance_after_sats=row["balance_after_sats"],
         timestamp=row["timestamp"],
-        meta=json.loads(row["meta"]) if row["meta"] else {},
+        meta=_load_meta(row["meta"]),
+        payment_hash=row["payment_hash"],
     )

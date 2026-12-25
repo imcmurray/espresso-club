@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import NoReturn
 
 from fastapi import APIRouter, HTTPException, Request
 
 # `time` is used by the leaderboard endpoint below.
 from pydantic import BaseModel
 
-from config import sats_to_usd, usd_to_sats
-from state import GiftBannerEntry
+from config import price_to_sats, sats_to_usd
+from db import Drink, User
+from payments import pay_and_confirm
+from purchase import Event, State, can_afford, ledger_event, step
+from state import AppState, GiftBannerEntry
 
 log = logging.getLogger("espresso.api")
 router = APIRouter(prefix="/api")
@@ -76,6 +80,141 @@ async def nfc_tap(event: TapEvent, request: Request):
             "unread_gifts": len(banner)}
 
 
+# ---- paying (shared by buy and gift) --------------------------------------
+#
+# A purchase claims the session before touching the network, so one tap can
+# pay at most once. From then on the routes use only post_message: another
+# member may tap while the payment is in progress.
+
+async def _fail(state: AppState, status: int, message: str) -> NoReturn:
+    await state.post_message(message)
+    raise HTTPException(status, message)
+
+
+def _price_or_400(drink: Drink) -> int:
+    try:
+        return price_to_sats(drink.price_usd)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+async def _claim(state: AppState, session, drink: Drink) -> None:
+    if not await state.claim_session(
+            session, message=f"⏳ Paying for your {drink.name}… please wait."):
+        raise HTTPException(409, "no active session — tap your card first")
+
+
+async def _unexpected(state: AppState, user: User) -> NoReturn:
+    """Call from an except block. The write-ahead row, if any, stays."""
+    log.exception("unexpected error during an order for %s", user.name)
+    await _fail(state, 500, f"{user.name}: something went wrong with your order. "
+                            "Please don't try again. See the operator.")
+
+
+async def _pay(state: AppState, *, payer: User, drink: Drink, cost_sats: int,
+               dest_invoice_key: str, memo: str,
+               extra_meta: dict | None = None) -> tuple[int, str, dict]:
+    """Pay for a drink, leaving a ledger row whatever happens.
+
+    Returns (ledger entry id, payment hash, meta) once payment is confirmed;
+    otherwise shows the customer why and raises.
+    """
+    not_charged = (f"{payer.name}: the payment didn't go through and you were "
+                   "not charged. Tap your card to try again.")
+    try:
+        invoice = await state.ln.create_invoice(
+            invoice_key=dest_invoice_key, amount_sats=cost_sats, memo=memo,
+        )
+        # Written before paying, so a crash mid-payment leaves a record.
+        meta = {"event": ledger_event(State.CLAIMED),
+                "payment_hash": invoice.payment_hash,
+                "drink_name": drink.name,
+                **(extra_meta or {})}
+        entry_id = state.db.record(
+            user_id=payer.id, kind="adjustment", drink_id=drink.id,
+            amount_sats=cost_sats, amount_usd=drink.price_usd,
+            meta=meta, payment_hash=invoice.payment_hash,
+        )
+    except Exception:
+        log.exception("could not set up a payment for %s — nothing was paid",
+                      payer.name)
+        await _fail(state, 502, not_charged)
+
+    outcome = step(State.CLAIMED, await pay_and_confirm(
+        state.ln, source_admin_key=payer.lnbits_admin_key,
+        dest_invoice_key=dest_invoice_key, invoice=invoice,
+    ))
+
+    if outcome is State.UNPAID:
+        # Keep the hash: a payment that settles unusually late stays traceable.
+        state.db.settle_entry(
+            entry_id, kind="adjustment",
+            meta={**meta, "event": ledger_event(outcome),
+                  "attempted_sats": cost_sats},
+            amount_sats=0, amount_usd=0.0,
+        )
+        log.warning("payment %s for %s did not go through",
+                    invoice.payment_hash, payer.name)
+        await _fail(state, 502, not_charged)
+
+    if outcome is State.UNKNOWN:
+        log.error("payment %s for %s is unconfirmed — check it in LNbits",
+                  invoice.payment_hash, payer.name)
+        await _fail(state, 504,
+                    f"{payer.name}: we couldn't confirm your payment for "
+                    f"{drink.name}. You may have been charged, so please don't "
+                    "pay again. See the operator.")
+
+    return entry_id, invoice.payment_hash, meta
+
+
+async def _refund(state: AppState, *, user: User, drink: Drink, cost_sats: int,
+                  purchase_entry_id: int, purchase_hash: str) -> State:
+    """Give the money back after the relay failed. Returns REFUNDED, or
+    REFUND_OWED if the refund did not (or may not have) gone through."""
+    outcome = State.REFUND_OWED
+    meta = {"event": ledger_event(outcome),
+            "drink_name": drink.name,
+            "purchase_entry_id": purchase_entry_id,
+            "purchase_payment_hash": purchase_hash}
+    # The debt is on record before the refund is attempted.
+    entry_id = state.db.record(
+        user_id=user.id, kind="adjustment", drink_id=drink.id,
+        amount_sats=cost_sats, amount_usd=drink.price_usd, meta=meta,
+    )
+
+    try:
+        invoice = await state.ln.create_invoice(
+            invoice_key=user.lnbits_invoice_key, amount_sats=cost_sats,
+            memo=f"Refund for {user.name}: {drink.name}",
+        )
+        meta["refund_payment_hash"] = invoice.payment_hash
+        state.db.settle_entry(entry_id, kind="adjustment", meta=meta,
+                              payment_hash=invoice.payment_hash)
+    except Exception:
+        log.exception("could not set up the refund for %s", user.name)
+        payment = Event.PAYMENT_REJECTED
+    else:
+        payment = await pay_and_confirm(
+            state.ln, source_admin_key=state.ln.admin_key,
+            dest_invoice_key=user.lnbits_invoice_key, invoice=invoice,
+        )
+
+    outcome = step(outcome, Event.REFUND_CONFIRMED
+                   if payment is Event.PAYMENT_CONFIRMED
+                   else Event.REFUND_FAILED)
+    if outcome is State.REFUNDED:
+        meta["event"] = ledger_event(outcome)
+    else:
+        meta["refund_outcome"] = (
+            "unpaid" if payment is Event.PAYMENT_REJECTED else "unknown")
+        log.error("refund owed to %s: %d sats (outcome %s, refund hash %s, "
+                  "ledger row %d)", user.name, cost_sats, meta["refund_outcome"],
+                  meta.get("refund_payment_hash"), entry_id)
+    state.db.settle_entry(entry_id, kind="adjustment", meta=meta)
+    return outcome
+
+
 @router.post("/buy/{drink_id}")
 async def buy_drink(drink_id: str, request: Request):
     state = request.app.state.app_state
@@ -91,45 +230,84 @@ async def buy_drink(drink_id: str, request: Request):
     if not user:
         raise HTTPException(500, "session user vanished")
 
-    cost_sats = usd_to_sats(drink.price_usd)
-    if session.balance_sats < cost_sats:
-        await state.clear_session(
-            message=f"{user.name}: balance too low for {drink.name} (${drink.price_usd:.2f}).",
-            topup_user_id=user.id,
-        )
-        raise HTTPException(402, "insufficient balance")
+    cost_sats = _price_or_400(drink)
+    await _claim(state, session, drink)
 
-    # Sink wallet: the operator's main LNbits wallet (the super-user's wallet,
-    # auto-discovered or set via LNBITS_ADMIN_KEY env). state.ln.admin_key is
-    # whatever the lifespan settled on after the auto-bootstrap, so it works
-    # whether the operator set the env explicitly or relied on discovery.
-    # LNbits accepts the admin key in place of an invoice key for inbound
-    # invoice creation.
-    treasury_key = state.ln.admin_key
-    if not treasury_key:
-        await state.clear_session(
-            message="Operator wallet key not configured — see espresso-app logs"
-        )
-        raise HTTPException(500, "no treasury_key available")
-    await state.ln.transfer_internal(
-        source_admin_key=user.lnbits_admin_key,
-        dest_invoice_key=treasury_key,
-        amount_sats=cost_sats,
-        memo=f"{user.name}: {drink.name}",
-    )
+    try:
+        if not can_afford(session.balance_sats, cost_sats):
+            await state.post_message(
+                f"{user.name}: balance too low for {drink.name} (${drink.price_usd:.2f}).",
+                topup_user_id=user.id,
+            )
+            raise HTTPException(402, "insufficient balance")
 
-    new_balance = await state.ln.wallet_balance_sats(invoice_key=user.lnbits_invoice_key)
-    state.db.record(
-        user_id=user.id, kind="purchase", drink_id=drink.id,
-        amount_sats=cost_sats, amount_usd=drink.price_usd,
-        balance_after_sats=new_balance,
-        meta={"drink_name": drink.name},
-    )
-    await state.relay.pulse(state.settings.grinder_pulse_seconds)
-    await state.clear_session(
-        message=f"☕ Enjoy your {drink.name}, {user.name}! (-${drink.price_usd:.2f}, "
-                f"balance ${sats_to_usd(new_balance):.2f})"
-    )
+        # Sink wallet: the operator's main LNbits wallet (the super-user's
+        # wallet, auto-discovered or set via LNBITS_ADMIN_KEY env).
+        # state.ln.admin_key is whatever the lifespan settled on after the
+        # auto-bootstrap, so it works whether the operator set the env
+        # explicitly or relied on discovery. LNbits accepts the admin key in
+        # place of an invoice key for inbound invoice creation.
+        treasury_key = state.ln.admin_key
+        if not treasury_key:
+            await state.post_message(
+                "Operator wallet key not configured — see espresso-app logs"
+            )
+            raise HTTPException(500, "no treasury_key available")
+
+        entry_id, payment_hash, _ = await _pay(
+            state, payer=user, drink=drink, cost_sats=cost_sats,
+            dest_invoice_key=treasury_key, memo=f"{user.name}: {drink.name}",
+        )
+
+        state.db.settle_entry(
+            entry_id, kind="purchase",
+            meta={"drink_name": drink.name, "payment_hash": payment_hash},
+        )
+        try:
+            await state.relay.pulse(state.settings.grinder_pulse_seconds)
+            delivery = Event.DELIVERED
+        except Exception:
+            log.exception("relay pulse failed for %s", user.name)
+            delivery = Event.DELIVERY_FAILED
+
+        if step(State.PAID, delivery) is State.REFUND_OWED:
+            refund = await _refund(
+                state, user=user, drink=drink, cost_sats=cost_sats,
+                purchase_entry_id=entry_id, purchase_hash=payment_hash,
+            )
+            if refund is State.REFUNDED:
+                await _fail(state, 503,
+                            f"{user.name}: the grinder didn't start, so your "
+                            f"${drink.price_usd:.2f} was refunded. Please tell "
+                            "the operator.")
+            await _fail(state, 503,
+                        f"{user.name}: the grinder didn't start and we couldn't "
+                        f"confirm your ${drink.price_usd:.2f} refund. It's on "
+                        "record. Please see the operator.")
+
+        # The drink is served: a failure from here on is only cosmetic.
+        new_balance = None
+        try:
+            balance = await state.ln.wallet_balance_sats(
+                invoice_key=user.lnbits_invoice_key)
+            state.db.set_balance_after(entry_id, balance)
+            new_balance = balance
+        except Exception:
+            log.exception("could not record the balance after %s's purchase",
+                          user.name)
+
+        balance_text = (f"balance ${sats_to_usd(new_balance):.2f}"
+                        if new_balance is not None
+                        else "balance unavailable right now")
+        await state.post_message(
+            f"☕ Enjoy your {drink.name}, {user.name}! (-${drink.price_usd:.2f}, "
+            f"{balance_text})"
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        await _unexpected(state, user)
+
     return {
         "status": "ok",
         "drink": drink.name,
@@ -169,56 +347,44 @@ async def send_gift(recipient_user_id: int, drink_id: str, request: Request):
     if not drink:
         raise HTTPException(404, "unknown drink")
 
-    cost_sats = usd_to_sats(drink.price_usd)
-    if session.balance_sats < cost_sats:
-        await state.clear_session(
-            message=f"{sender.name}: not enough to gift {drink.name} "
-                    f"(${drink.price_usd:.2f}).",
-            topup_user_id=sender.id,
+    cost_sats = _price_or_400(drink)
+    await _claim(state, session, drink)
+
+    try:
+        if not can_afford(session.balance_sats, cost_sats):
+            await state.post_message(
+                f"{sender.name}: not enough to gift {drink.name} "
+                f"(${drink.price_usd:.2f}).",
+                topup_user_id=sender.id,
+            )
+            raise HTTPException(402, "insufficient balance")
+
+        # Move sats from sender's wallet to recipient's wallet via LNbits
+        # internal transfer. Same primitive as a drink purchase — just a
+        # different sink.
+        entry_id, payment_hash, _ = await _pay(
+            state, payer=sender, drink=drink, cost_sats=cost_sats,
+            dest_invoice_key=recipient.lnbits_invoice_key,
+            memo=f"🎁 from {sender.name}: {drink.name}",
+            extra_meta={"recipient_user_id": recipient.id,
+                        "recipient_name": recipient.name},
         )
-        raise HTTPException(402, "insufficient balance")
 
-    # Move sats from sender's wallet to recipient's wallet via LNbits internal
-    # transfer. Same primitive as a drink purchase — just a different sink.
-    await state.ln.transfer_internal(
-        source_admin_key=sender.lnbits_admin_key,
-        dest_invoice_key=recipient.lnbits_invoice_key,
-        amount_sats=cost_sats,
-        memo=f"🎁 from {sender.name}: {drink.name}",
-    )
+        # Gift row (the recipient's banner) and ledger entries for both sides,
+        # all or nothing. Gifts never pulse the relay.
+        state.db.complete_gift(
+            entry_id, sender=sender, recipient=recipient, drink=drink,
+            amount_sats=cost_sats, payment_hash=payment_hash,
+        )
+        await state.post_message(
+            f"🎁 You gifted {recipient.name} a {drink.name}! "
+            f"They'll see it on their next tap."
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        await _unexpected(state, sender)
 
-    # Record the gift so the recipient sees a banner on their next tap.
-    state.db.create_gift(
-        sender_user_id=sender.id,
-        recipient_user_id=recipient.id,
-        drink_id=drink.id,
-        drink_name=drink.name,
-        amount_sats=cost_sats,
-        amount_usd=drink.price_usd,
-    )
-
-    # Ledger entries for both sides — keeps leaderboards & history complete.
-    state.db.record(
-        user_id=sender.id, kind="adjustment", drink_id=drink.id,
-        amount_sats=cost_sats, amount_usd=drink.price_usd,
-        meta={"event": "gift_sent",
-              "recipient_user_id": recipient.id,
-              "recipient_name": recipient.name,
-              "drink_name": drink.name},
-    )
-    state.db.record(
-        user_id=recipient.id, kind="adjustment", drink_id=drink.id,
-        amount_sats=cost_sats, amount_usd=drink.price_usd,
-        meta={"event": "gift_received",
-              "sender_user_id": sender.id,
-              "sender_name": sender.name,
-              "drink_name": drink.name},
-    )
-
-    await state.clear_session(
-        message=f"🎁 You gifted {recipient.name} a {drink.name}! "
-                f"They'll see it on their next tap."
-    )
     return {
         "status": "ok",
         "recipient": recipient.name,

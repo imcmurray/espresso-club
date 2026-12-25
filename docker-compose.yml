@@ -166,6 +166,8 @@ services:
       RELAY_DRIVER: ${RELAY_DRIVER:-simulator}
       SHELLY_HOST: ${SHELLY_HOST:-}
       GRINDER_PULSE_SECONDS: ${GRINDER_PULSE_SECONDS:-30}
+      TOPUP_MIN_USD: ${TOPUP_MIN_USD:-1}
+      TOPUP_MAX_USD: ${TOPUP_MAX_USD:-200}
       DRINKS_CONFIG: /app/drinks.yaml
       DATABASE_PATH: /data/espresso.sqlite3
     volumes:

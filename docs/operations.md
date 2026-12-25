@@ -88,6 +88,78 @@ For production you should:
   is in LNbits. The espresso DB is a convenience cache for analytics, not the
   authoritative ledger.
 
+## Payment problems
+
+`/admin` lists what needs you under **Refunds owed** and **Payments to check**.
+Neither heading appears when there is nothing to do. A purchase that is still in
+progress may show under "Payments to check" for a few seconds; reload before
+acting. Nothing is retried or reconciled automatically.
+
+### Ledger events (`meta.event`)
+
+| Event | Meaning | What to do |
+|---|---|---|
+| `payment_unknown` | We couldn't tell whether the payment went through (or the app stopped mid-payment). No drink or gift was recorded. | Look up the hash, then repay if needed and mark `payment_checked`. |
+| `refund_owed` | The grinder didn't start and the refund didn't go through, or couldn't be confirmed. `meta.refund_outcome` is `unpaid` or `unknown`; if it is missing, treat it as `unknown`. | Check the refund hash, repay if needed and mark `refund_settled`. |
+| `relay_failed_refund` | The grinder didn't start and the member was refunded. | Check the relay (power, Wi-Fi, `SHELLY_HOST`). |
+| `payment_not_charged` | The payment didn't go through (0 sats; `meta.attempted_sats` holds the price). | Nothing. If a member says they were charged, look up the hash. |
+| `gift_sent` / `gift_received` | A completed gift. | Nothing. |
+
+### What the customer was told
+
+| Message on the screen | Meaning |
+|---|---|
+| "the payment didn't go through and you were not charged. Tap your card to try again." | `payment_not_charged`, or the invoice couldn't be created (no row). |
+| "we couldn't confirm your payment … You may have been charged, so please don't pay again." | `payment_unknown`. |
+| "the grinder didn't start, so your $X was refunded." | `relay_failed_refund`. |
+| "the grinder didn't start and we couldn't confirm your $X refund." | `refund_owed`. |
+| "something went wrong with your order. Please don't try again." | An unexpected error. Check `docker logs espresso-app`, then `/admin` and Recent activity: the payment row, if one was written, is still there. |
+
+### Looking up a hash in LNbits
+
+The payment is visible in both wallets' transaction history in the LNbits UI.
+By API, use the invoice key of the wallet that **received** it — the operator
+wallet for a purchase, the member's wallet for a refund, the recipient's for a
+gift (member keys are in the `lnbits_invoice_key` column of the espresso DB's
+`users` table):
+
+```bash
+curl -H "X-Api-Key: <invoice key>" http://<host>:5000/api/v1/payments/<hash>
+```
+
+`"paid": true` means the money moved. A 404 or `"paid": false` means it has not.
+
+### Repaying a member
+
+1. Create an invoice on the member's wallet for the sats shown on `/admin`:
+
+   ```bash
+   curl -X POST http://<host>:5000/api/v1/payments \
+     -H "X-Api-Key: <member's invoice key>" \
+     -H "Content-Type: application/json" \
+     -d '{"out": false, "amount": <sats>, "memo": "espresso refund"}'
+   ```
+
+2. In LNbits, open the operator wallet, choose **Send**, and paste the
+   `payment_request` from the response.
+
+For an unconfirmed **gift** that did go through, the money is in the
+recipient's wallet, not the operator's, and no gift banner was recorded: tell
+both members, or move the sats back by hand.
+
+### Clearing an entry
+
+Once dealt with, change the row's event so it leaves the list. Use the row
+number shown on `/admin`, against the espresso DB (path under "Auditing"):
+
+```sql
+-- a refund you have paid (or confirmed had already arrived)
+UPDATE ledger SET meta = json_set(meta, '$.event', 'refund_settled') WHERE id = <row>;
+
+-- an unconfirmed payment you have checked
+UPDATE ledger SET meta = json_set(meta, '$.event', 'payment_checked') WHERE id = <row>;
+```
+
 ## Disaster recovery
 
 | Failure                              | Recovery                                                    |
