@@ -39,6 +39,7 @@ class PaymentStatus:
     paid: bool
     amount_sats: int | None   # signed: negative means outgoing
     payment_hash: str
+    failed: bool = False   # LNbits has recorded this payment as failed
 
 
 @dataclass
@@ -265,10 +266,12 @@ class LNbitsClient:
             # msat -> sat, truncating toward zero so the sign is kept.
             msat = int(msat)
             amount_sats = msat // 1000 if msat >= 0 else -(-msat // 1000)
+        paid = bool(data.get("paid"))
         return PaymentStatus(
-            paid=bool(data.get("paid")),
+            paid=paid,
             amount_sats=amount_sats,
             payment_hash=details.get("payment_hash") or payment_hash,
+            failed=not paid and details.get("status") == "failed",
         )
 
     async def is_invoice_paid(self, *, invoice_key: str, payment_hash: str) -> bool:

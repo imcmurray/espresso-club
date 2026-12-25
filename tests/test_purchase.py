@@ -39,10 +39,10 @@ def test_step_matches_transition_table(state, event):
     assert step(state, event) is State[expected]
 
 
-def _expected_event(checks):
+def _expected_event(checks, failed_for_good):
     if True in checks:
         return Event.PAYMENT_CONFIRMED
-    if checks and checks[-1] is False:
+    if failed_for_good:
         return Event.PAYMENT_REJECTED
     return Event.PAYMENT_UNRESOLVED
 
@@ -51,7 +51,10 @@ def _expected_event(checks):
     c for n in range(4) for c in itertools.product((True, False, None), repeat=n)
 ])
 def test_resolve_checks(checks):
-    assert resolve_checks(checks) is _expected_event(checks)
+    assert resolve_checks(checks) is _expected_event(checks, False)
+    for failed in (True, False):
+        assert (resolve_checks(checks, failed_for_good=failed)
+                is _expected_event(checks, failed))
 
 
 @pytest.mark.parametrize("balance,cost,ok", [
@@ -66,10 +69,11 @@ def test_ledger_event_and_needs_operator():
     assert {s.name: ledger_event(s) for s in State} == {
         "CLAIMED": "payment_unknown", "UNKNOWN": "payment_unknown",
         "UNPAID": "payment_not_charged", "REFUND_OWED": "refund_owed",
-        "REFUNDED": "relay_failed_refund", "PAID": None, "SERVED": None,
+        "REFUNDED": "relay_failed_refund", "PAID": "delivery_unconfirmed",
+        "SERVED": None,
     }
     assert {s for s in State if needs_operator(s)} == {
-        State.UNKNOWN, State.REFUND_OWED}
+        State.PAID, State.UNKNOWN, State.REFUND_OWED}
 
 
 def test_purchase_module_is_pure():

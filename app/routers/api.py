@@ -168,6 +168,14 @@ async def _pay(state: AppState, *, payer: User, drink: Drink, cost_sats: int,
     return entry_id, invoice.payment_hash, meta
 
 
+def _settle_purchase(state: AppState, entry_id: int, drink: Drink,
+                     payment_hash: str) -> None:
+    state.db.settle_entry(
+        entry_id, kind="purchase",
+        meta={"drink_name": drink.name, "payment_hash": payment_hash},
+    )
+
+
 async def _refund(state: AppState, *, user: User, drink: Drink, cost_sats: int,
                   purchase_entry_id: int, purchase_hash: str) -> State:
     """Give the money back after the relay failed. Returns REFUNDED, or
@@ -182,6 +190,9 @@ async def _refund(state: AppState, *, user: User, drink: Drink, cost_sats: int,
         user_id=user.id, kind="adjustment", drink_id=drink.id,
         amount_sats=cost_sats, amount_usd=drink.price_usd, meta=meta,
     )
+    # Only now does the paid row leave the operator's list, so a power cut in
+    # between shows both rows rather than neither.
+    _settle_purchase(state, purchase_entry_id, drink, purchase_hash)
 
     try:
         invoice = await state.ln.create_invoice(
@@ -254,14 +265,16 @@ async def buy_drink(drink_id: str, request: Request):
             )
             raise HTTPException(500, "no treasury_key available")
 
-        entry_id, payment_hash, _ = await _pay(
+        entry_id, payment_hash, meta = await _pay(
             state, payer=user, drink=drink, cost_sats=cost_sats,
             dest_invoice_key=treasury_key, memo=f"{user.name}: {drink.name}",
         )
 
+        # Paid but not yet served: stays on the operator's list until the
+        # pulse returns, so a shutdown or cancellation leaves a trace.
         state.db.settle_entry(
-            entry_id, kind="purchase",
-            meta={"drink_name": drink.name, "payment_hash": payment_hash},
+            entry_id, kind="adjustment",
+            meta={**meta, "event": ledger_event(State.PAID)},
         )
         try:
             await state.relay.pulse(state.settings.grinder_pulse_seconds)
@@ -284,6 +297,13 @@ async def buy_drink(drink_id: str, request: Request):
                         f"{user.name}: the grinder didn't start and we couldn't "
                         f"confirm your ${drink.price_usd:.2f} refund. It's on "
                         "record. Please see the operator.")
+
+        try:
+            _settle_purchase(state, entry_id, drink, payment_hash)
+        except Exception:
+            # The coffee was delivered; the row just stays listed.
+            log.exception("served %s but could not settle ledger row %d",
+                          user.name, entry_id)
 
         # The drink is served: a failure from here on is only cosmetic.
         new_balance = None

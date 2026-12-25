@@ -6,6 +6,8 @@ import sqlite3
 
 from db import Database
 
+from .flow_helpers import run_app
+
 OLD_SCHEMA = """
 CREATE TABLE users (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
@@ -71,6 +73,41 @@ def test_old_database_migrates_and_reopens_unchanged(tmp_path):
     # The tolerated bad rows must not break the dashboard's queries.
     assert len(db.recent_global()) == len(METAS)
     assert db.unresolved_payments() == []
+
+
+def test_reopen_and_reboot_leave_open_rows_unchanged(tmp_path, monkeypatch,
+                                                     fake_ln):
+    path = str(tmp_path / "espresso.sqlite3")   # the file run_app uses
+    db = Database(path)
+    user = db.create_user(
+        name="Ann", lnbits_wallet_id="w", lnbits_admin_key="a",
+        lnbits_invoice_key="i", nfc_uid="CARD-Ann")
+    for n, event in enumerate(
+            ("delivery_unconfirmed", "payment_unknown", "refund_owed")):
+        db.record(
+            user_id=user.id, kind="adjustment", drink_id="espresso",
+            amount_sats=800, amount_usd=0.4, payment_hash=f"h{n}",
+            meta={"event": event, "payment_hash": f"h{n}",
+                  "drink_name": "Espresso"})
+
+    def ledger():
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute("SELECT * FROM ledger ORDER BY id").fetchall()
+        finally:
+            conn.close()
+
+    before = ledger()
+    assert len(Database(path).unresolved_payments()) == 3
+    assert ledger() == before
+
+    async def scenario(env):
+        assert len(env.state.db.unresolved_payments()) == 3
+        assert ledger() == before
+
+    for _ in range(2):
+        run_app(monkeypatch, tmp_path, fake_ln, scenario)
+        assert ledger() == before
 
 
 def test_fresh_database_has_the_unique_index(tmp_path):

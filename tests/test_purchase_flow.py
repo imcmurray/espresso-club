@@ -179,8 +179,7 @@ def test_write_ahead_insert_failure_pays_nothing(run, fake_ln, monkeypatch):
 
 
 @pytest.mark.parametrize("action", ["buy", "gift"])
-@pytest.mark.parametrize("error", [
-    PaymentRejected("nope"), TimeoutError(), httpx.ReadError("dropped")])
+@pytest.mark.parametrize("error", [PaymentRejected("nope")])
 def test_payment_that_did_not_move_money(run, fake_ln, action, error, caplog):
     async def scenario(env):
         await _setup(env)
@@ -198,11 +197,29 @@ def test_payment_that_did_not_move_money(run, fake_ln, action, error, caplog):
                    and row["payment_hash"] in rec.getMessage()
                    for rec in caplog.records)
         assert fake_ln.calls.count("pay_invoice") == 1
-        if isinstance(error, PaymentRejected):
-            assert "is_invoice_paid" not in fake_ln.calls
+        assert "is_invoice_paid" not in fake_ln.calls
+        assert "get_payment" not in fake_ln.calls
         assert env.wallet("Ann").balance_sats == START_SATS
         _assert_nothing_delivered(env)
         assert (await _act(env, action)).status_code == 409
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("action", ["buy", "gift"])
+@pytest.mark.parametrize("error", [TimeoutError(), httpx.ReadError("dropped")])
+def test_unclear_then_unpaid_goes_to_the_operator(run, fake_ln, action, error):
+    async def scenario(env):
+        await _setup(env)
+        fake_ln.faults["pay_invoice"] = Fault(before=error)
+        r = await _act(env, action)
+        _assert_error(env, r, 504, "don't pay again", "See the operator")
+        [row] = env.rows()
+        assert (row["kind"], row["meta"]["event"]) == (
+            "adjustment", "payment_unknown")
+        assert row["amount_sats"] == ESPRESSO_SATS
+        assert row["payment_hash"] == row["meta"]["payment_hash"]
+        _assert_nothing_delivered(env)
 
     run(scenario)
 
@@ -323,10 +340,15 @@ def test_purchase_row_exists_when_relay_is_called(run):
         env.state.relay = Spy()
         r = await env.buy()
         assert r.status_code == 200, r.text
-        assert [x["kind"] for x in seen] == ["purchase"]
-        assert set(seen[0]["meta"]) == {"drink_name", "payment_hash"}
-        assert seen[0]["balance_after_sats"] is None
+        [during] = seen
+        assert (during["kind"], during["meta"]["event"]) == (
+            "adjustment", "delivery_unconfirmed")
+        assert during["amount_sats"] == ESPRESSO_SATS
+        assert during["payment_hash"] == during["meta"]["payment_hash"]
+        assert during["balance_after_sats"] is None
         [row] = env.rows()
+        assert row["kind"] == "purchase"
+        assert set(row["meta"]) == {"drink_name", "payment_hash"}
         assert row["balance_after_sats"] == PAID_SATS
         assert r.json()["new_balance_sats"] == PAID_SATS
 
@@ -364,7 +386,7 @@ REFUND_FAILURES = {
     "rejected": ({"refund:pay_invoice": Fault(before=PaymentRejected("no"))},
                  "unpaid"),
     "checks_say_unpaid": ({"refund:pay_invoice": Fault(before=TimeoutError())},
-                          "unpaid"),
+                          "unknown"),
     "unconfirmed": ({"refund:pay_invoice": Fault(after=TimeoutError()),
                      "refund:is_invoice_paid": Fault(before=TimeoutError())},
                     "unknown"),
@@ -451,7 +473,8 @@ def test_money_is_never_lost_in_any_combination(run, fake_ln):
             r = await env.buy()
             pulsed = env.relay.pulse_count - pulses
             open_rows = [e for _, e in env.events(last)
-                         if e in ("refund_owed", "payment_unknown")]
+                         if e in ("refund_owed", "payment_unknown",
+                                  "delivery_unconfirmed")]
             lower = env.wallet("Ann").balance_sats < START_SATS
             if r.status_code not in (200, 502, 503, 504):
                 bad.append((combo, "status", r.status_code))
@@ -567,7 +590,7 @@ class ScriptedLN:
     (PaymentRejected("no"), [], Event.PAYMENT_REJECTED, 0),
     (ValueError("body"), [True], Event.PAYMENT_CONFIRMED, 1),
     (ValueError("body"), [False, None, True], Event.PAYMENT_CONFIRMED, 3),
-    (ValueError("body"), [None, None, False], Event.PAYMENT_REJECTED, 3),
+    (ValueError("body"), [None, None, False], Event.PAYMENT_UNRESOLVED, 3),
     (ValueError("body"), [False, False, None], Event.PAYMENT_UNRESOLVED, 3),
     (ValueError("body"), ["hang", "hang", "hang"], Event.PAYMENT_UNRESOLVED, 3),
 ])
@@ -652,3 +675,561 @@ def test_get_payment_404_is_unpaid_and_500_raises():
         _client_call(_status(500), "get_payment",
                      invoice_key="i", payment_hash="h")
     assert info.value.status_code == 500
+
+
+@pytest.mark.parametrize("paid,details,failed", [
+    (False, {"status": "failed"}, True),
+    (False, {"status": "pending"}, False),
+    (False, {"status": "success"}, False),
+    (False, {"status": "weird"}, False),
+    (False, {}, False),
+    (False, None, False),
+    (True, {"status": "failed"}, False),
+    (True, {"status": "success"}, False),
+])
+def test_get_payment_failed_flag(paid, details, failed):
+    body = {"paid": paid}
+    if details is not None:
+        body["details"] = details
+    got = _client_call(_status(200, json.dumps(body)), "get_payment",
+                       invoice_key="i", payment_hash="h")
+    assert got.failed is failed
+
+
+def test_get_payment_404_is_not_failed():
+    got = _client_call(_status(404), "get_payment",
+                       invoice_key="i", payment_hash="h")
+    assert got.failed is False
+
+
+# ---- delivery (spec AC 1, 6-8; behaviour 1-10) -----------------------------
+
+def _listed(env):
+    return [e for e, _ in env.state.db.unresolved_payments()]
+
+
+def test_row_is_listed_while_the_relay_is_pulsing(run):
+    async def scenario(env):
+        await _setup(env)
+        gate = asyncio.Event()
+        env.relay.fault = Fault(gate=gate)
+        task = asyncio.create_task(env.buy())
+        await env.wait_until(lambda: env.relay.entered == 1)
+        [row] = env.rows()
+        assert (row["kind"], row["meta"]["event"]) == (
+            "adjustment", "delivery_unconfirmed")
+        assert row["meta"]["drink_name"] == "Espresso"
+        assert row["amount_sats"] == ESPRESSO_SATS
+        assert row["amount_usd"] == pytest.approx(0.40)
+        assert row["payment_hash"] == row["meta"]["payment_hash"]
+        assert [e.id for e in _listed(env)] == [row["id"]]
+        # Not a purchase yet, so not on the leaderboard.
+        assert env.state.db.leaderboard(since_ts=0) == []
+        gate.set()
+        assert (await asyncio.wait_for(task, 10)).status_code == 200
+        [row] = env.rows()
+        assert row["kind"] == "purchase"
+        assert set(row["meta"]) == {"drink_name", "payment_hash"}
+        assert _listed(env) == []
+        assert len(env.state.db.leaderboard(since_ts=0)) == 1
+
+    run(scenario)
+
+
+def test_purchase_is_settled_before_any_further_await(run, monkeypatch):
+    async def scenario(env):
+        await _setup(env)
+        yielded, seen = [], []
+
+        class Relay:
+            async def pulse(self, seconds):
+                asyncio.get_running_loop().call_soon(yielded.append, True)
+
+        env.state.relay = Relay()
+        real = env.state.db.settle_entry
+
+        def spy(entry_id, **kwargs):
+            if kwargs["kind"] == "purchase":
+                seen.append(bool(yielded))
+            return real(entry_id, **kwargs)
+
+        monkeypatch.setattr(env.state.db, "settle_entry", spy)
+        assert (await env.buy()).status_code == 200
+        assert seen == [False]
+
+    run(scenario)
+
+
+def test_gift_is_recorded_without_waiting_after_payment(run, fake_ln):
+    """Behaviour 8: nothing, not even the state lock, between confirmation
+    and complete_gift."""
+    async def scenario(env):
+        await _setup(env)
+        gate = asyncio.Event()
+        fake_ln.faults["pay_invoice"] = Fault(gate=gate)
+        task = asyncio.create_task(env.gift("Bob"))
+        await env.wait_until(lambda: "pay_invoice" in fake_ln.calls)
+        async with env.state._lock:
+            gate.set()
+            await env.wait_until(lambda: len(env.gifts()) == 1)
+        assert (await asyncio.wait_for(task, 10)).status_code == 200
+
+    run(scenario)
+
+
+def test_failed_settle_after_pulse_is_still_served(run, monkeypatch, caplog):
+    async def scenario(env):
+        await _setup(env)
+        real = env.state.db.settle_entry
+
+        def settle(entry_id, **kwargs):
+            if kwargs["kind"] == "purchase":
+                raise OSError("disk")
+            return real(entry_id, **kwargs)
+
+        monkeypatch.setattr(env.state.db, "settle_entry", settle)
+        r = await env.buy()
+        assert r.status_code == 200, r.text
+        assert "Enjoy your Espresso" in env.state.last_message
+        assert env.relay.pulse_count == 1
+        [row] = _listed(env)
+        assert row.meta["event"] == "delivery_unconfirmed"
+        assert any(rec.levelno >= logging.ERROR
+                   and str(row.id) in rec.getMessage()
+                   for rec in caplog.records)
+
+    run(scenario)
+
+
+def test_failed_delivery_unconfirmed_write_never_pulses(run, fake_ln,
+                                                        monkeypatch):
+    async def scenario(env):
+        await _setup(env)
+        real = env.state.db.settle_entry
+
+        def settle(entry_id, **kwargs):
+            if kwargs["meta"].get("event") == "delivery_unconfirmed":
+                raise OSError("disk")
+            return real(entry_id, **kwargs)
+
+        monkeypatch.setattr(env.state.db, "settle_entry", settle)
+        r = await env.buy()
+        _assert_error(env, r, 500, "something went wrong")
+        assert env.relay.entered == 0
+        assert env.events() == [("adjustment", "payment_unknown")]
+        assert len(_listed(env)) == 1
+
+    run(scenario)
+
+
+def test_failed_debt_insert_leaves_delivery_unconfirmed(run, fake_ln,
+                                                        monkeypatch):
+    async def scenario(env):
+        await _setup(env)
+        env.relay.fault = Fault(before=RuntimeError("relay"))
+        real = env.state.db.record
+
+        def record(**kwargs):
+            if kwargs["meta"].get("event") == "refund_owed":
+                raise OSError("disk")
+            return real(**kwargs)
+
+        monkeypatch.setattr(env.state.db, "record", record)
+        _assert_error(env, await env.buy(), 500, "something went wrong")
+        assert env.events() == [("adjustment", "delivery_unconfirmed")]
+        assert not any(c.startswith("refund:") for c in fake_ln.calls)
+
+    run(scenario)
+
+
+def test_failed_settle_in_refund_attempts_no_refund(run, fake_ln, monkeypatch):
+    async def scenario(env):
+        await _setup(env)
+        env.relay.fault = Fault(before=RuntimeError("relay"))
+        real = env.state.db.settle_entry
+
+        def settle(entry_id, **kwargs):
+            if kwargs["kind"] == "purchase":
+                raise OSError("disk")
+            return real(entry_id, **kwargs)
+
+        monkeypatch.setattr(env.state.db, "settle_entry", settle)
+        _assert_error(env, await env.buy(), 500, "something went wrong")
+        assert env.events() == [("adjustment", "delivery_unconfirmed"),
+                                ("adjustment", "refund_owed")]
+        assert len(_listed(env)) == 2
+        assert not any(c.startswith("refund:") for c in fake_ln.calls)
+
+    run(scenario)
+
+
+# ---- unclear payments (spec AC 10, 11; behaviour 12-16) --------------------
+
+def _payer_lookup(monkeypatch, fake_ln, *, result):
+    """Replace get_payment, which only the payer-side lookup goes through
+    (the fake's is_invoice_paid does not call it)."""
+    seen = []
+
+    async def get_payment(*, invoice_key, payment_hash):
+        fake_ln.calls.append("get_payment")
+        seen.append((invoice_key, payment_hash))
+        if result == "hang":
+            await asyncio.sleep(60)
+        if isinstance(result, BaseException):
+            raise result
+        paid, amount, failed = result
+        return PaymentStatus(paid, amount, payment_hash, failed=failed)
+
+    monkeypatch.setattr(fake_ln, "get_payment", get_payment)
+    return seen
+
+
+@pytest.mark.parametrize("action", ["buy", "gift"])
+@pytest.mark.parametrize("checks_answer", [True, False])
+def test_failed_for_good_is_not_charged(run, fake_ln, monkeypatch, action,
+                                        checks_answer):
+    async def scenario(env):
+        await _setup(env)
+        fake_ln.faults["pay_invoice"] = Fault(before=TimeoutError())
+        if not checks_answer:
+            fake_ln.faults["is_invoice_paid"] = Fault(before=TimeoutError())
+        seen = _payer_lookup(monkeypatch, fake_ln,
+                             result=(False, -ESPRESSO_SATS, True))
+        r = await _act(env, action)
+        _assert_error(env, r, 502, "not charged")
+        [row] = env.rows()
+        assert row["meta"]["event"] == "payment_not_charged"
+        assert (row["amount_sats"], row["amount_usd"]) == (0, 0)
+        assert row["meta"]["attempted_sats"] == ESPRESSO_SATS
+        assert seen == [(env.wallet("Ann").admin_key, row["payment_hash"])]
+        assert fake_ln.calls.count("pay_invoice") == 1
+        assert fake_ln.calls.count("is_invoice_paid") == 3
+        assert _listed(env) == []
+        _assert_nothing_delivered(env)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("action", ["buy", "gift"])
+@pytest.mark.parametrize("result", [
+    (False, ESPRESSO_SATS, True),       # incoming invoice
+    (False, None, True),                # no amount
+    (False, 0, True),                   # not outgoing
+    (False, -ESPRESSO_SATS, False),     # pending / unrecognised
+    (True, -ESPRESSO_SATS, False),      # payer says paid: still unresolved
+    (False, None, False),               # 404
+    RuntimeError("500"), TimeoutError(), "hang",
+], ids=["incoming", "no-amount", "zero", "pending", "payer-paid", "404",
+        "error", "timeout", "hang"])
+def test_lookup_that_is_not_proof_stays_unresolved(run, fake_ln, monkeypatch,
+                                                   action, result):
+    async def scenario(env):
+        await _setup(env)
+        if result == "hang":
+            monkeypatch.setattr(payments, "CHECK_TIMEOUT_SECONDS", 0.2)
+        fake_ln.faults["pay_invoice"] = Fault(before=TimeoutError())
+        seen = _payer_lookup(monkeypatch, fake_ln, result=result)
+        r = await _act(env, action)
+        _assert_error(env, r, 504, "don't pay again", "See the operator")
+        [row] = env.rows()
+        assert row["meta"]["event"] == "payment_unknown"
+        assert row["amount_sats"] == ESPRESSO_SATS
+        assert len(seen) == 1
+        assert len(_listed(env)) == 1
+        _assert_nothing_delivered(env)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("action", ["buy", "gift"])
+def test_paid_check_skips_the_payer_lookup(run, fake_ln, action):
+    async def scenario(env):
+        await _setup(env)
+        fake_ln.faults["pay_invoice"] = Fault(after=TimeoutError())
+        assert (await _act(env, action)).status_code == 200
+        assert fake_ln.calls.count("is_invoice_paid") == 1
+        assert "get_payment" not in fake_ln.calls
+
+    run(scenario)
+
+
+def test_refund_that_failed_for_good_is_unpaid(run, fake_ln):
+    class Everything:
+        def __contains__(self, item):
+            return True
+
+    async def scenario(env):
+        await _setup(env)
+        env.relay.fault = Fault(before=RuntimeError("relay"))
+        fake_ln.faults["refund:pay_invoice"] = Fault(before=TimeoutError())
+        fake_ln.failed_hashes = Everything()
+        _assert_error(env, await env.buy(), 503, "see the operator")
+        refund = env.rows()[1]
+        assert refund["meta"]["refund_outcome"] == "unpaid"
+        assert fake_ln.calls.count("refund:get_payment") == 1
+
+    run(scenario)
+
+
+# ---- cancellation at every await (spec AC 2-4, 7) --------------------------
+
+def _lost():
+    return Fault(before=TimeoutError())
+
+
+def _moved():
+    return Fault(after=TimeoutError())
+
+
+def _cancel_cases(prefix, pay_key):
+    """(faults, where to pause) for the awaits of one payment."""
+    p = prefix
+    no_answer = {p + "is_invoice_paid": _lost()}
+    cases = {
+        "create_invoice": ({}, ("gate", p + "create_invoice")),
+        "create_invoice_after": ({}, ("gate_after", p + "create_invoice")),
+        "pay_before": ({}, ("gate", p + "pay_invoice")),
+        "pay_after": ({}, ("gate_after", p + "pay_invoice")),
+    }
+    for how, fault in (("lost", _lost), ("moved", _moved)):
+        cases[f"check_{how}"] = (
+            {p + pay_key: fault()}, ("gate", p + "is_invoice_paid"))
+        cases[f"delay_{how}"] = (
+            {p + pay_key: fault(), **no_answer}, ("delay", p))
+        cases[f"payer_lookup_{how}"] = (
+            {p + pay_key: fault(), **no_answer}, ("gate", p + "get_payment"))
+    return cases
+
+
+BUY_CASES = {
+    "claim": ({}, ("claim",)),
+    **_cancel_cases("", "pay_invoice"),
+    "pulse_before": ({}, ("relay", "gate")),
+    "pulse_after": ({}, ("relay", "gate_after")),
+    "balance": ({}, ("gate", "wallet_balance_sats")),
+    "final_message": ({}, ("message", "wallet_balance_sats")),
+    "not_charged_message": (
+        {"pay_invoice": Fault(before=PaymentRejected("no"))},
+        ("message", "pay_invoice")),
+    "unknown_message": ({"pay_invoice": _moved(),
+                         "is_invoice_paid": _lost()},
+                        ("message", "get_payment")),
+}
+GIFT_CASES = {
+    "claim": ({}, ("claim",)),
+    **_cancel_cases("", "pay_invoice"),
+    "final_message": ({}, ("message", "pay_invoice")),
+    "unknown_message": ({"pay_invoice": _moved(),
+                         "is_invoice_paid": _lost()},
+                        ("message", "get_payment")),
+}
+REFUND_CASES = {
+    **_cancel_cases("refund:", "pay_invoice"),
+    "refunded_message": ({}, ("message", "refund:pay_invoice")),
+    "owed_message": ({"refund:pay_invoice": _moved(),
+                      "refund:is_invoice_paid": _lost()},
+                     ("message", "refund:get_payment")),
+}
+
+
+async def _cancel_at(env, fake_ln, monkeypatch, start, where):
+    """Run `start()`, pause it at `where` and cancel the request there."""
+    kind = where[0]
+    never = asyncio.Event()
+    lock = env.state._lock
+
+    def lock_has_waiter():
+        return any(not w.done() for w in (lock._waiters or ()))
+
+    async def cancel(task):
+        assert not task.done()
+        task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(task, return_exceptions=True), 10)
+        assert task.cancelled()
+
+    if kind == "claim":
+        async with lock:
+            task = asyncio.create_task(start())
+            await env.wait_until(lock_has_waiter)
+            await cancel(task)
+        return
+    if kind == "message":
+        name, gate = where[1], asyncio.Event()
+        fault = fake_ln.faults.get(name) or Fault()
+        fault.gate, previous = gate, fault.gate
+        fake_ln.faults[name] = fault
+        try:
+            task = asyncio.create_task(start())
+            await env.wait_until(lambda: name in fake_ln.calls)
+            async with lock:
+                gate.set()
+                await env.wait_until(lock_has_waiter)
+                await cancel(task)
+        finally:
+            fault.gate = previous
+        return
+
+    if kind == "delay":
+        monkeypatch.setattr(payments, "CHECK_DELAY_SECONDS", 1000)
+        name = where[1] + "is_invoice_paid"
+        task = asyncio.create_task(start())
+        await env.wait_until(lambda: name in fake_ln.calls)
+        await asyncio.sleep(0.05)
+    elif kind == "relay":
+        env.relay.fault = Fault(**{where[1]: never})
+        task = asyncio.create_task(start())
+        await env.wait_until(lambda: env.relay.entered == 1)
+    else:
+        name = where[1]
+        old = fake_ln.faults.get(name)
+        fake_ln.faults[name] = Fault(
+            before=old.before if old else None,
+            after=old.after if old else None, **{kind: never})
+        # A paused call never reaches its own error, which is fine here.
+        task = asyncio.create_task(start())
+        await env.wait_until(lambda: name in fake_ln.calls)
+    await cancel(task)
+
+
+def _count_returned_pulses(env):
+    returned = []
+    pulse = env.relay.pulse
+
+    async def counted(seconds):
+        await pulse(seconds)
+        returned.append(True)
+
+    env.relay.pulse = counted
+    return returned
+
+
+def _assert_money_accounted_for(env, returned):
+    if env.wallet("Ann").balance_sats >= START_SATS:
+        return
+    if returned or env.gifts():
+        return
+    [charged] = [r for r in env.rows() if r["payment_hash"]
+                 and r["meta"].get("event") != "refund_owed"]
+    assert charged["id"] in [e.id for e in _listed(env)], env.events()
+
+
+@pytest.mark.parametrize("name", list(BUY_CASES))
+def test_cancel_anywhere_in_buy(run, fake_ln, monkeypatch, name):
+    faults, where = BUY_CASES[name]
+
+    async def scenario(env):
+        await _setup(env)
+        returned = _count_returned_pulses(env)
+        fake_ln.faults = {k: Fault(before=v.before, after=v.after)
+                          for k, v in faults.items()}
+        await _cancel_at(env, fake_ln, monkeypatch, env.buy, where)
+        _assert_money_accounted_for(env, returned)
+        assert fake_ln.calls.count("pay_invoice") <= 1
+        if name.startswith("pulse"):
+            assert env.events() == [("adjustment", "delivery_unconfirmed")]
+        if name in ("balance", "final_message"):
+            [row] = env.rows()
+            assert row["kind"] == "purchase"
+            assert set(row["meta"]) == {"drink_name", "payment_hash"}
+            assert _listed(env) == []
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("name", list(GIFT_CASES))
+def test_cancel_anywhere_in_gift(run, fake_ln, monkeypatch, name):
+    faults, where = GIFT_CASES[name]
+
+    async def scenario(env):
+        await _setup(env)
+        fake_ln.faults = {k: Fault(before=v.before, after=v.after)
+                          for k, v in faults.items()}
+        await _cancel_at(env, fake_ln, monkeypatch,
+                         lambda: env.gift("Bob"), where)
+        _assert_money_accounted_for(env, [])
+        assert fake_ln.calls.count("pay_invoice") <= 1
+        assert env.relay.entered == 0
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("name", list(REFUND_CASES))
+def test_cancel_anywhere_in_refund(run, fake_ln, monkeypatch, name):
+    faults, where = REFUND_CASES[name]
+
+    async def scenario(env):
+        await _setup(env)
+        env.relay.fault = Fault(before=RuntimeError("relay"))
+        fake_ln.faults = {k: Fault(before=v.before, after=v.after)
+                          for k, v in faults.items()}
+        await _cancel_at(env, fake_ln, monkeypatch, env.buy, where)
+        purchase_row, refund = env.rows()
+        assert purchase_row["kind"] == "purchase"
+        if name == "refunded_message":
+            assert refund["meta"]["event"] == "relay_failed_refund"
+            assert env.wallet("Ann").balance_sats == START_SATS
+            return
+        assert refund["meta"]["event"] == "refund_owed"
+        assert refund["id"] in [e.id for e in _listed(env)]
+        if not name.startswith("create_invoice"):
+            assert refund["meta"]["refund_payment_hash"]
+            assert (refund["meta"]["refund_payment_hash"]
+                    == refund["payment_hash"])
+        if name != "owed_message":
+            assert "refund_outcome" not in refund["meta"]
+
+    run(scenario)
+
+
+# ---- gift failure matrix (spec AC 17) --------------------------------------
+
+def test_gift_failure_matrix(run, fake_ln, monkeypatch):
+    def boom():
+        return RuntimeError("boom")
+
+    pay = {
+        "ok": {}, "no_invoice": {"create_invoice": Fault(before=boom())},
+        "rejected": {"pay_invoice": Fault(before=PaymentRejected("no"))},
+        "lost_before": {"pay_invoice": Fault(before=boom())},
+        "lost_after": {"pay_invoice": Fault(after=boom())},
+    }
+    check = {"answers": {}, "fails": {"is_invoice_paid": Fault(before=boom())}}
+
+    async def scenario(env):
+        await env.member("Ann")
+        await env.member("Bob")
+        real = env.state.db.complete_gift
+
+        def broken(*args, **kwargs):
+            raise OSError("disk")
+
+        bad = []
+        for combo in itertools.product(pay, check, ("ok", "fails")):
+            p, c, recording = combo
+            env.wallet("Ann").balance_sats = START_SATS
+            fake_ln.faults = {}
+            await env.tap("Ann")
+            fake_ln.faults = {**pay[p], **check[c]}
+            monkeypatch.setattr(env.state.db, "complete_gift",
+                                real if recording == "ok" else broken)
+            last = max((x["id"] for x in env.rows()), default=0)
+            gifts = len(env.gifts())
+            r = await env.gift("Bob")
+            recorded = len(env.gifts()) - gifts
+            listed = [e for e in _listed(env) if e.id > last]
+            lower = env.wallet("Ann").balance_sats < START_SATS
+            if r.status_code not in (200, 500, 502, 504):
+                bad.append((combo, "status", r.status_code))
+            if fake_ln.calls.count("pay_invoice") > 1:
+                bad.append((combo, "paid twice"))
+            if lower and not (recorded == 1 or listed):
+                bad.append((combo, "money lost", env.events(last)))
+            if "not charged" in r.text and lower:
+                bad.append((combo, "said not charged"))
+            if (await env.gift("Bob")).status_code != 409:
+                bad.append((combo, "repeat not 409"))
+        assert bad == []
+        assert env.relay.entered == 0
+
+    run(scenario)

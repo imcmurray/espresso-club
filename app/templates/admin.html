@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block title %}Admin · Espresso Club{% endblock %}
 {% block content %}
+{% macro lnbits_line(reading) %}
+{% if reading == 'paid' %}<div>LNbits now says: paid</div>
+{% elif reading == 'unpaid' %}<div>LNbits now says: unpaid so far</div>
+{% elif reading == 'no answer' %}<div>LNbits gave no answer</div>
+{% endif %}
+{% endmacro %}
 <section class="admin">
     <p>
         <a href="/admin/drinks">→ Manage drinks menu</a> ·
@@ -19,6 +25,7 @@
             <code class="small">{{ entry.meta.get('refund_payment_hash') }}</code></div>
         {% endif %}
         <div>Purchase payment: <code class="small">{{ entry.meta.get('purchase_payment_hash') }}</code></div>
+        {{ lnbits_line(lnbits_says.get(entry.id)) }}
     </div>
     {% endfor %}
     {% endif %}
@@ -29,6 +36,19 @@
     <div class="status-card status-down payment-issue">
         <strong>{{ name }}</strong> · {{ entry.meta.get('drink_name') or entry.drink_id }}
         {% if entry.meta.get('recipient_name') %}(gift for {{ entry.meta.get('recipient_name') }}){% endif %} ·
+        ${{ "%.2f"|format(entry.amount_usd) }} ({{ entry.amount_sats }} sats) ·
+        {{ fmt_ts(entry.timestamp) }} · row #{{ entry.id }}
+        <div>Payment: <code class="small">{{ entry.payment_hash or entry.meta.get('payment_hash') }}</code></div>
+        {{ lnbits_line(lnbits_says.get(entry.id)) }}
+    </div>
+    {% endfor %}
+    {% endif %}
+
+    {% if deliveries_unconfirmed %}
+    <h2>Paid, not confirmed served</h2>
+    {% for entry, name in deliveries_unconfirmed %}
+    <div class="status-card status-down payment-issue">
+        <strong>{{ name }}</strong> · {{ entry.meta.get('drink_name') or entry.drink_id }} ·
         ${{ "%.2f"|format(entry.amount_usd) }} ({{ entry.amount_sats }} sats) ·
         {{ fmt_ts(entry.timestamp) }} · row #{{ entry.id }}
         <div>Payment: <code class="small">{{ entry.payment_hash or entry.meta.get('payment_hash') }}</code></div>
