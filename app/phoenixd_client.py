@@ -23,12 +23,12 @@ import httpx
 log = logging.getLogger("espresso.phoenixd")
 
 
-def discover_password() -> str | None:
-    """Read Phoenixd's HTTP API password from the mounted phoenixd-data
-    volume. Returns None if the file isn't there (FakeWallet mode or the
-    operator hasn't enabled the phoenixd profile).
+def discover_password(conf_path: str) -> str | None:
+    """Read Phoenixd's HTTP API password from the phoenix.conf at conf_path.
+    Returns None if the file isn't there (FakeWallet mode or the operator
+    hasn't enabled the phoenixd profile).
     """
-    conf = Path("/phoenixd-data/phoenix.conf")
+    conf = Path(conf_path)
     if not conf.exists():
         return None
     for line in conf.read_text().splitlines():

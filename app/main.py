@@ -102,10 +102,46 @@ def _bootstrap_lnbits_admin_key() -> str | None:
         return None
 
 
+def load_admin_credentials(path: str) -> tuple[str, str] | None:
+    """(username, password) from the JSON file at path; None if there is no such file.
+    Raises RuntimeError, naming the path and none of the content, if the file is unusable."""
+    # "from None" keeps the file's content out of the startup traceback.
+    try:
+        raw = Path(path).read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise RuntimeError(f"{path}: cannot be read") from None
+    try:
+        creds = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise RuntimeError(f"{path}: not valid JSON") from None
+    if isinstance(creds, dict):
+        username = creds.get("username")
+        password = creds.get("password")
+        if (isinstance(username, str) and username
+                and isinstance(password, str) and password):
+            return username, password
+    raise RuntimeError(f"{path}: no username or password")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     drinks_cfg = get_drinks()
+
+    # Optional admin username/password for admin-only LNbits endpoints (e.g.
+    # PUT /users/api/v1/user/{id} to set usernames on auto-created accounts
+    # so they show up named in the LNbits user list) and for the /admin login.
+    # Written by lnbits-init to admin.json on first boot. Loaded before
+    # anything else is opened: an unusable file stops the startup.
+    admin_username, admin_password = None, None
+    creds = load_admin_credentials(settings.lnbits_credentials_file)
+    if creds:
+        admin_username, admin_password = creds
+        log.info("loaded LNbits admin credentials from %s",
+                 settings.lnbits_credentials_file)
+
     db = Database(settings.database_path)
 
     # If the operator didn't set LNBITS_ADMIN_KEY explicitly, try to discover
@@ -126,22 +162,6 @@ async def lifespan(app: FastAPI):
                         "env (run scripts/lnbits-admin-url.sh on the host to "
                         "fetch the value).")
 
-    # Optional admin username/password for admin-only LNbits endpoints (e.g.
-    # PUT /users/api/v1/user/{id} to set usernames on auto-created accounts
-    # so they show up named in the LNbits user list). Written by lnbits-init
-    # to /lnbits-data/admin.json on first boot.
-    admin_username, admin_password = None, None
-    creds_path = Path("/lnbits-data/admin.json")
-    if creds_path.exists():
-        try:
-            creds = json.loads(creds_path.read_text())
-            admin_username = creds.get("username")
-            admin_password = creds.get("password")
-            if admin_username:
-                log.info("loaded LNbits admin credentials from %s", creds_path)
-        except (json.JSONDecodeError, OSError) as e:
-            log.warning("couldn't read %s: %s", creds_path, e)
-
     ln = LNbitsClient(
         settings.lnbits_url, admin_key,
         admin_username=admin_username,
@@ -150,17 +170,17 @@ async def lifespan(app: FastAPI):
     relay = make_relay(settings.relay_driver, settings.shelly_host)
 
     # Optional Phoenixd client for the /admin/node status page. Password is
-    # auto-discovered from the same volume mount we use for LNbits's
-    # phoenix.conf reading. If phoenixd-data isn't mounted (FakeWallet
-    # deployment) the client is created with no password and the status
-    # page will say "Phoenixd not configured."
-    phoenixd_password = discover_phoenixd_password()
+    # auto-discovered from phoenix.conf (PHOENIXD_CONF_FILE). If there is no
+    # such file (FakeWallet deployment) the client is created with no password
+    # and the status page will say "Phoenixd not configured."
+    phoenixd_password = discover_phoenixd_password(settings.phoenixd_conf_file)
     phoenixd = PhoenixdClient(settings.phoenixd_url, phoenixd_password)
     if phoenixd_password:
         log.info("Phoenixd client configured (url=%s)", settings.phoenixd_url)
     else:
-        log.info("Phoenixd password not found at /phoenixd-data/phoenix.conf — "
-                 "/admin/node will show as unconfigured")
+        log.info("Phoenixd password not found at %s — "
+                 "/admin/node will show as unconfigured",
+                 settings.phoenixd_conf_file)
 
     # First-boot seed: if the drinks table is empty, populate it from the
     # YAML. After that, the YAML is ignored — the admin UI is the source of
@@ -185,9 +205,9 @@ async def lifespan(app: FastAPI):
         log.info("/admin protected by Basic auth (username=%s)", admin_username)
     else:
         log.warning("/admin is UNAUTHENTICATED — no admin.json found at "
-                    "/lnbits-data/admin.json. Anyone on the network can "
+                    "%s. Anyone on the network can "
                     "edit drinks, see users, reassign cards. Fine for tests, "
-                    "not fine for prod.")
+                    "not fine for prod.", settings.lnbits_credentials_file)
 
     log.info("Espresso app starting — relay=%s lnbits=%s",
              settings.relay_driver, settings.lnbits_url)
@@ -211,9 +231,10 @@ app.include_router(api.router)
 @app.middleware("http")
 async def admin_basic_auth(request: Request, call_next):
     """Gate /admin* with HTTP Basic Auth using the LNbits-init-generated
-    credentials in /lnbits-data/admin.json. If those creds aren't loaded
+    credentials from LNBITS_CREDENTIALS_FILE. If there is no such file
     (test env, dev with no LNbits), /admin is open — a warning gets
-    logged at startup so it's not silent."""
+    logged at startup so it's not silent. An unusable file stops the
+    startup instead."""
     path = request.url.path
     if not (path == "/admin" or path.startswith("/admin/")):
         return await call_next(request)

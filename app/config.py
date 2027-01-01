@@ -37,6 +37,9 @@ class Settings(BaseSettings):
 
     phoenixd_url: str = "http://phoenixd:9740"
 
+    lnbits_credentials_file: str = "/lnbits-data/admin.json"
+    phoenixd_conf_file: str = "/phoenixd-data/phoenix.conf"
+
     relay_driver: str = "simulator"
     shelly_host: str = ""
     grinder_pulse_seconds: int = 30
