@@ -27,11 +27,22 @@ def _qr_data_url(payload: str) -> str:
 
 
 @router.get("/topup/{user_id}", response_class=HTMLResponse)
-async def topup_page(request: Request, user_id: int):
+async def topup_page(request: Request, user_id: int, amount: str | None = None):
     state = request.app.state.app_state
     user = state.db.get_user(user_id)
     if not user:
         raise HTTPException(404, "user not found")
+
+    amounts = state.drinks.topup_amounts_usd
+    # A string, so that junk shows the normal page instead of a 422.
+    try:
+        chosen = float(amount or "")
+    except ValueError:
+        chosen = None
+    if chosen is not None and topup_amount_ok(chosen):
+        chosen = round(chosen, 2)
+        if chosen > 0:
+            amounts = [chosen] + [a for a in amounts if a != chosen]
 
     balance_sats = await state.ln.wallet_balance_sats(invoice_key=user.lnbits_invoice_key)
     return templates.TemplateResponse(
@@ -40,8 +51,7 @@ async def topup_page(request: Request, user_id: int):
         {
             "user": user,
             "balance_usd": sats_to_usd(balance_sats),
-            "amounts": [a for a in state.drinks.topup_amounts_usd
-                        if topup_amount_ok(a)],
+            "amounts": [a for a in amounts if topup_amount_ok(a)],
         },
     )
 
