@@ -99,15 +99,29 @@ port regex is `^(S|ACM|AMA|USB)\d+$`.
 
 **The container needs the device passed through.** `docker-compose.yml` ships
 `devices: []` on the `nfc-daemon` service so that simulator-only deploys work on
-machines with no reader attached. On the Pi, add the device:
+machines with no reader attached. The daemon runs as uid 10001, so it also needs
+the group that owns the device node. On the Pi, add the device and that group,
+and build with reader support:
 
 ```yaml
   nfc-daemon:
-    devices:
+    build:
+      context: .
+      dockerfile: nfc_daemon/Dockerfile
+      args:
+        WITH_HARDWARE: "1"
+    devices:                # replaces "devices: []"
       - "/dev/ttyACM0:/dev/ttyACM0"
+    group_add:
+      - "20"                # the number printed by stat
 ```
 
-Keep it out of the committed default — Compose fails to start the service if a
+Get the group number on the host with `stat -c '%g' /dev/ttyACM0`. See
+[Reader access from the container](../README.md#reader-access-from-the-container)
+for the full steps, including what to do if it prints `0` and how to pass
+through a native USB reader.
+
+Keep the device out of the committed default — Compose fails to start the service if a
 listed device doesn't exist, which would break every dev and CI deploy.
 
 ### Budget alternative: PN532 breakout in UART mode (~$24)
@@ -231,7 +245,11 @@ ${EDITOR:-nano} /docker/espresso-club/.env
 # 3b. Pass the reader through to the container (see "NFC reader" above).
 #     Not in the committed compose file, because Compose refuses to start a
 #     service whose listed device is absent.
-${EDITOR:-nano} docker-compose.yml   # nfc-daemon: devices: ["/dev/ttyACM0:/dev/ttyACM0"]
+stat -c '%g' /dev/ttyACM0           # group number for group_add, usually 20
+${EDITOR:-nano} docker-compose.yml   # nfc-daemon, all three:
+#   devices: ["/dev/ttyACM0:/dev/ttyACM0"]
+#   group_add: ["20"]
+#   build -> args: WITH_HARDWARE: "1"
 
 # 4. Build + start
 cd /docker/espresso-club
@@ -281,8 +299,9 @@ The cron `scripts/backup.sh` (TODO: write me) tars all three volumes nightly.
      re-seat the USB-C cable and check `dmesg | tail`.
   2. `python3 -m nfc --search-tty` — nfcpy's own diagnostic. Run it on the
      **host**, outside Docker, to isolate driver problems from container ones.
-  3. If it works on the host but not in the container, the device isn't passed
-     through — see [NFC reader](#nfc-reader).
+  3. If it works on the host but not in the container, either the device isn't
+     passed through, or the `group_add` number is missing or wrong (permission
+     denied) — see [NFC reader](#nfc-reader).
 - **`nfcpy` errors on the device path** — `usb` only finds native-USB readers,
   and there is **no `i2c:` support at all**. The USB-C PN532 needs
   `tty:ACM0:pn532`.

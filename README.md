@@ -116,8 +116,8 @@ Pin a specific build for production by setting `ESPRESSO_TAG=<git-sha>` in
 docker compose up -d --build
 ```
 
-Inside its container, the app runs as the unprivileged user `espresso`
-(uid 10001).
+Inside their containers, the app, the NFC daemon and the Slack bot each run as
+the unprivileged user `espresso` (uid 10001).
 
 ### Verify the stack
 
@@ -172,6 +172,62 @@ TL;DR: `docker compose --profile phoenixd up -d`, copy the API key, update LNbit
 ## Hardware deployment (Raspberry Pi)
 
 See [`docs/hardware.md`](./docs/hardware.md).
+
+### Reader access from the container
+
+With a real NFC reader, the `nfc-daemon` container keeps running as uid 10001.
+The reader's device node belongs to a group on the host, and `group_add` gives
+the container user that group. [`docs/hardware.md`](./docs/hardware.md#nfc-reader)
+covers choosing and testing a reader.
+
+1. Find the group number on the host:
+
+   ```bash
+   stat -c '%g' /dev/ttyACM0
+   ```
+
+   Use the number, not the name: Compose looks names up inside the container,
+   where they can differ. On Debian and Raspberry Pi OS it is usually `20`
+   (`dialout`).
+
+2. Edit the `nfc-daemon` service in `docker-compose.yml`:
+
+   ```yaml
+     nfc-daemon:
+       build:
+         context: .
+         dockerfile: nfc_daemon/Dockerfile
+         args:
+           WITH_HARDWARE: "1"
+       devices:                # replaces "devices: []"
+         - "/dev/ttyACM0:/dev/ttyACM0"
+       group_add:
+         - "20"                # the number printed by stat
+   ```
+
+3. Set these in `.env`:
+
+   ```bash
+   TAP_SIMULATOR=false
+   NFC_DEVICE=tty:ACM0:pn532
+   ```
+
+4. Build and start:
+
+   ```bash
+   docker compose up -d --build nfc-daemon
+   ```
+
+   The prebuilt image is built without `WITH_HARDWARE=1`, so it has no reader
+   support, and a later `docker compose pull` replaces the local build with it.
+
+If `stat` prints `0`, the node belongs to root. Add a udev rule on the host that
+gives it another group; do not add group 0 and do not set `user: root`.
+
+For a native USB reader (`NFC_DEVICE=usb`), pass `/dev/bus/usb:/dev/bus/usb`
+instead. Those nodes normally belong to root, so the host needs a udev rule that
+gives the reader a group with read and write access; put that group's number in
+`group_add`.
 
 ## Phases
 
