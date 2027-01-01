@@ -20,6 +20,7 @@ Configuration via env vars:
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 import httpx
@@ -37,6 +38,7 @@ SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN")
 ESPRESSO_APP_URL = os.environ.get("ESPRESSO_APP_URL", "http://espresso-app:8080")
 LOW_BALANCE_USD = float(os.environ.get("LOW_BALANCE_THRESHOLD_USD", "2.00"))
 LEADERBOARD_CHANNEL = os.environ.get("LEADERBOARD_CHANNEL")
+DEFAULT_TOPUP_USD = 10.0
 
 if not (SLACK_BOT_TOKEN and SLACK_APP_TOKEN):
     raise SystemExit("SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be set")
@@ -49,6 +51,20 @@ def call_app(method: str, path: str, **kwargs) -> dict:
         r = client.request(method, f"{ESPRESSO_APP_URL}{path}", **kwargs)
         r.raise_for_status()
         return r.json() if r.content else {}
+
+
+def parse_topup_amount(text: str | None) -> float | None:
+    """Dollars to top up, rounded to cents; the default for None, None if unusable."""
+    if text is None:
+        return DEFAULT_TOPUP_USD
+    try:
+        amount = float(text.removeprefix("$"))
+    except ValueError:
+        return None
+    if not math.isfinite(amount):
+        return None
+    amount = round(amount, 2)
+    return amount if amount > 0 else None
 
 
 # ---- slash command --------------------------------------------------------
@@ -70,36 +86,53 @@ def handle_espresso(ack, body, respond, client):
         )
         return
 
-    if sub == "balance":
-        u = call_app("GET", f"/api/slack/user/{slack_user}")
-        if not u.get("found"):
-            respond("You're not registered yet — type `/espresso join`.")
+    try:
+        if sub == "balance":
+            u = call_app("GET", f"/api/slack/user/{slack_user}")
+            if not u.get("found"):
+                respond("You're not registered yet — type `/espresso join`.")
+                return
+            respond(f"Hi {u['name']} — balance: *${u['balance_usd']:.2f}*")
             return
-        respond(f"Hi {u['name']} — balance: *${u['balance_usd']:.2f}*")
-        return
 
-    if sub == "topup":
-        amount = float(args[1]) if len(args) > 1 else 10.0
-        u = call_app("GET", f"/api/slack/user/{slack_user}")
-        if not u.get("found"):
-            respond("You're not registered yet — type `/espresso join`.")
+        if sub == "topup":
+            amount = parse_topup_amount(args[1] if len(args) > 1 else None)
+            if amount is None:
+                respond(
+                    "Sorry, I couldn't read that amount. Try "
+                    "`/espresso topup 25`, or `/espresso topup` for "
+                    f"${DEFAULT_TOPUP_USD:.0f}."
+                )
+                return
+            u = call_app("GET", f"/api/slack/user/{slack_user}")
+            if not u.get("found"):
+                respond("You're not registered yet — type `/espresso join`.")
+                return
+            respond(
+                f"Tap to top up *${amount:.2f}*: "
+                f"{ESPRESSO_APP_URL}/topup/{u['id']}?amount={amount:.2f}"
+            )
             return
-        respond(
-            f"Tap to top up *${amount:.2f}*: "
-            f"{ESPRESSO_APP_URL}/topup/{u['id']}"
-        )
-        return
 
-    if sub == "leaderboard":
-        rows = call_app("GET", "/api/leaderboard")
-        if not rows:
-            respond("Leaderboard is empty — go drink some coffee!")
+        if sub == "leaderboard":
+            rows = call_app("GET", "/api/leaderboard")
+            if not rows:
+                respond("Leaderboard is empty — go drink some coffee!")
+                return
+            lines = [
+                f"{i+1}. {r['name']} — {r['drinks']} drinks, ${r['usd']:.2f}"
+                for i, r in enumerate(rows[:10])
+            ]
+            respond("☕ *Top caffeine consumers (30 days)*\n" + "\n".join(lines))
             return
-        lines = [
-            f"{i+1}. {r['name']} — {r['drinks']} drinks, ${r['usd']:.2f}"
-            for i, r in enumerate(rows[:10])
-        ]
-        respond("☕ *Top caffeine consumers (30 days)*\n" + "\n".join(lines))
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        # The exception text can hold the URL, so only its class is logged.
+        status = (f" (status {e.response.status_code})"
+                  if isinstance(e, httpx.HTTPStatusError) else "")
+        log.warning("/espresso %s: app call failed: %s%s",
+                    sub, type(e).__name__, status)
+        respond("Sorry, I can't reach the Espresso Club right now. "
+                "Please try again in a minute.")
         return
 
     respond(

@@ -10,7 +10,7 @@
         <button hx-post="/topup/{{ user.id }}/{{ amt }}"
                 hx-target="#invoice"
                 hx-swap="innerHTML">
-            ${{ "%.0f"|format(amt) }}
+            ${{ ("%.0f" if amt == amt|round else "%.2f")|format(amt) }}
         </button>
         {% endfor %}
     </div>

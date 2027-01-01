@@ -235,6 +235,96 @@ def test_configured_limits_apply(run):
     run(scenario, env={"TOPUP_MIN_USD": "5", "TOPUP_MAX_USD": "10"})
 
 
+# ---- chosen amount on the page (?amount=) ----------------------------------
+
+def _buttons(page, user_id):
+    """(posted amount, label) for each top-up button, in page order."""
+    return [(float(a), label.strip()) for a, label in re.findall(
+        rf'<button\s+hx-post="/topup/{user_id}/([^"]+)"[^>]*>(.*?)</button>',
+        page, re.S)]
+
+
+def _page_buttons(run, query, **kw):
+    found = []
+
+    async def scenario(env):
+        await env.member("Ann", sats=0)
+        uid = env.users["Ann"].id
+        r = await env.client.get(f"/topup/{uid}{query}")
+        assert r.status_code == 200, r.text
+        found.extend(_buttons(r.text, uid))
+
+    run(scenario, **kw)
+    return found
+
+
+def test_chosen_amount_comes_first(run):
+    buttons = _page_buttons(run, "?amount=25")
+    assert [a for a, _ in buttons] == [25, 5, 10, 20, 50]
+    assert [t for _, t in buttons] == ["$25", "$5", "$10", "$20", "$50"]
+
+
+@pytest.mark.parametrize("query", ["?amount=20", "?amount=20.00"])
+def test_chosen_preset_moves_to_front(run, query):
+    buttons = _page_buttons(run, query)
+    assert [a for a, _ in buttons] == [20, 5, 10, 50]
+
+
+@pytest.mark.parametrize("query,amount,label", [
+    ("?amount=12.50", 12.5, "$12.50"),
+    ("?amount=12.349", 12.35, "$12.35"),
+    ("?amount=199.99", 199.99, "$199.99"),
+    ("?amount=1", 1.0, "$1"),
+    ("?amount=200", 200.0, "$200"),
+])
+def test_chosen_amount_label_matches_post(run, query, amount, label):
+    buttons = _page_buttons(run, query)
+    assert buttons[0] == (amount, label)
+    assert [a for a, _ in buttons[1:]] == [5, 10, 20, 50]
+
+
+@pytest.mark.parametrize("query", ["", "?amount="] + [
+    f"?amount={a}" for a in (
+        "abc", "%2425", "nan", "inf", "-inf", "0", "-5", "0.99", "200.01",
+        # Outside the limit before rounding, inside it after.
+        "0.999", "200.001")])
+def test_unusable_chosen_amount_shows_presets(run, query):
+    buttons = _page_buttons(run, query)
+    assert buttons == [(5, "$5"), (10, "$10"), (20, "$20"), (50, "$50")]
+
+
+@pytest.mark.parametrize("amount,expected", [
+    ("7", [7, 5, 10]), ("20", [5, 10])])
+def test_chosen_amount_respects_configured_limits(run, amount, expected):
+    buttons = _page_buttons(
+        run, f"?amount={amount}",
+        env={"TOPUP_MIN_USD": "5", "TOPUP_MAX_USD": "10"})
+    assert [a for a, _ in buttons] == expected
+
+
+def test_page_with_amount_creates_no_invoice(run, fake_ln):
+    async def scenario(env):
+        await env.member("Ann", sats=0)
+        fake_ln.calls.clear()
+        before = set(fake_ln.invoices)
+        r = await env.client.get(f"/topup/{env.users['Ann'].id}?amount=25")
+        assert r.status_code == 200
+        assert "create_invoice" not in fake_ln.calls
+        assert set(fake_ln.invoices) == before
+        assert env.rows() == []
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("query", ["", "?amount=25", "?amount=abc"])
+def test_page_for_unknown_user_is_404(run, query):
+    async def scenario(env):
+        r = await env.client.get(f"/topup/9999{query}")
+        assert r.status_code == 404
+
+    run(scenario)
+
+
 # ---- drink prices (AC 25) --------------------------------------------------
 
 BAD_PRICES = ["nan", "inf", "-1", "0", "0.000001"]

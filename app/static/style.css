@@ -271,7 +271,7 @@ button {
 button:hover { filter: brightness(1.1); }
 
 .topup-buttons { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-.topup-buttons button { flex: 1; min-width: 4rem; }
+.topup-buttons button { flex: 1 0 auto; min-width: 4rem; white-space: nowrap; }
 
 .invoice-card {
     margin-top: 2rem;
