@@ -116,6 +116,9 @@ Pin a specific build for production by setting `ESPRESSO_TAG=<git-sha>` in
 docker compose up -d --build
 ```
 
+Inside its container, the app runs as the unprivileged user `espresso`
+(uid 10001).
+
 ### Verify the stack
 
 ```
