@@ -2,6 +2,11 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# The daemon runs as this user.
+RUN groupadd --gid 10001 espresso \
+    && useradd --uid 10001 --gid 10001 --no-create-home \
+        --shell /usr/sbin/nologin espresso
+
 # nfcpy needs libusb at runtime for real PN532 support. We only install it when
 # building with --build-arg WITH_HARDWARE=1 to keep simulator builds tiny and
 # to avoid apt-get layers in environments where apparmor blocks them.
@@ -20,5 +25,8 @@ RUN if [ "$WITH_HARDWARE" = "1" ]; then \
         grep -v '^nfcpy' /app/requirements.txt | pip install --no-cache-dir -r /dev/stdin; \
     fi
 COPY nfc_daemon/ /app/
+RUN chmod -R a+rX /app
+
+USER espresso
 
 CMD ["python3", "-u", "daemon.py"]
