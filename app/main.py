@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
@@ -239,6 +240,52 @@ async def admin_basic_auth(request: Request, call_next):
         "Authentication required.\n", status_code=401,
         headers={"WWW-Authenticate": 'Basic realm="Espresso Club Admin"'},
     )
+
+
+def _host_port(authority: str, default_port: int) -> tuple[str, int] | None:
+    """(lower-cased host, port) of "host" or "host:port"; None if malformed."""
+    match = re.fullmatch(
+        r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?", authority)
+    if match is None:
+        return None
+    host, digits = match.groups()
+    port = default_port if digits is None else int(digits)
+    if port > 65535:
+        return None
+    return host.lower(), port
+
+
+def _is_own_origin(origin: str, host: str) -> bool:
+    """True if the Origin header names the same host and port as the Host header."""
+    match = re.fullmatch(r"([A-Za-z]+)://(.+)", origin)
+    if match is None:
+        return False
+    default_port = {"http": 80, "https": 443}.get(match[1].lower())
+    if default_port is None:
+        return False
+    theirs = _host_port(match[2], default_port)
+    return theirs is not None and theirs == _host_port(host, default_port)
+
+
+# Must stay below admin_basic_auth: the middleware registered last runs first.
+@app.middleware("http")
+async def own_pages_only(request: Request, call_next):
+    """Refuse a write that the browser says came from somewhere other than this
+    app's own pages. Requests with neither Sec-Fetch-Site nor Origin pass."""
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return await call_next(request)
+
+    sites = request.headers.getlist("sec-fetch-site")
+    origins = request.headers.getlist("origin")
+    hosts = request.headers.getlist("host")
+    own_site = all(site in ("same-origin", "none") for site in sites)
+    own_origin = not origins or (
+        len(origins) == 1 and len(hosts) == 1
+        and _is_own_origin(origins[0], hosts[0]))
+    if own_site and own_origin:
+        return await call_next(request)
+    return Response("Request refused.\n", status_code=403,
+                    media_type="text/plain")
 
 
 @app.get("/")
